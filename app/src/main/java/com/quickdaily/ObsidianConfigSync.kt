@@ -183,14 +183,32 @@ object ObsidianConfigSync {
             if (identity(prefs, VaultStoragePrefs.current(context).rootPath) == id) {
                 context.getSharedPreferences(CACHE, 0).edit().putString(key(id), encode(result)).apply()
                 val r = result.rules
+                val existingLinkFormat = prefs.getString("image_link_format", "described").orEmpty()
+                val nextLinkFormat = resolvedImageLinkFormat(
+                    appLoaded = result.appLoaded,
+                    sameOwner = sameOwner,
+                    markdownLinks = r.markdownLinks,
+                    existingFormat = existingLinkFormat,
+                )
                 prefs.edit().putString("diary_folder", r.diaryFolder).putString("date_format", r.dateFormat)
                     .putString(OWNER, vault.trimEnd('/'))
                     .putString("template_path", r.templatePath).putString("image_storage_path", r.attachmentFolder.takeUnless { it == "/" }.orEmpty())
-                    .putString("image_link_format", if (r.markdownLinks) "described" else "obsidian_wikilink")
+                    .putString("image_link_format", nextLinkFormat)
                     .putString("link_path_format", r.linkPathFormat).apply()
                 ObsidianFileIndex.request(context, vault)
             }
             result
         }
+    }
+
+    internal fun resolvedImageLinkFormat(
+        appLoaded: Boolean,
+        sameOwner: Boolean,
+        markdownLinks: Boolean,
+        existingFormat: String,
+    ): String = if (appLoaded || !sameOwner) {
+        if (markdownLinks) "described" else "obsidian_wikilink"
+    } else {
+        existingFormat
     }
 }

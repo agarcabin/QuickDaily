@@ -142,11 +142,31 @@ fun MdRenderer(
                         )
                     }
                 }
+                is MdLine.Ordered -> {
+                    Row(modifier = Modifier.padding(start = 8.dp, top = 1.dp, bottom = 1.dp)) {
+                        BasicText(
+                            text = AnnotatedString(line.prefix),
+                            style = LocalTextStyle.current.copy(
+                                color = colors.onSurface,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        TagHighlightedBasicText(
+                            display = prepared.display,
+                            hiddenRanges = prepared.hiddenRanges,
+                            style = LocalTextStyle.current.copy(color = colors.onSurface)
+                        )
+                    }
+                }
                 is MdLine.Image -> {
                     val known = indexedPaths[vaultBasePath]
-                    val bitmap by produceState<android.graphics.Bitmap?>(null, line, vaultBasePath, sourceNotePath, imageStoragePath, known) {
-                        value = null
-                        value = withContext(Dispatchers.IO) {
+                    var bitmap by remember(line, vaultBasePath, sourceNotePath, imageStoragePath) {
+                        mutableStateOf<android.graphics.Bitmap?>(null)
+                    }
+                    LaunchedEffect(line, vaultBasePath, sourceNotePath, imageStoragePath, known) {
+                        if (bitmap != null) return@LaunchedEffect
+                        val decoded = withContext(Dispatchers.IO) {
                             runCatching {
                                 val input = listOf(line, vaultBasePath, sourceNotePath, imageStoragePath, known)
                                 imageReader.load("image:${vaultBasePath}:${sourceNotePath}:${line.wiki}:${line.path}", input) {
@@ -154,6 +174,9 @@ fun MdRenderer(
                                     ImageRead(paths.firstNotNullOfOrNull { decodeImageBitmap(context, it) })
                                 }.bitmap
                             }.getOrNull()
+                        }
+                        if (decoded != null) {
+                            bitmap = decoded
                         }
                     }
                     val loadedBitmap = bitmap
@@ -205,6 +228,7 @@ private fun prepareMdLines(
             is MdLine.Heading -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
             is MdLine.Task -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
             is MdLine.Bullet -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
+            is MdLine.Ordered -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
             is MdLine.Plain -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
         }
     }
@@ -295,12 +319,13 @@ sealed class MdLine {
         val actionRef: TaskActionRef = TaskActionRef(index, "", ""),
     ) : MdLine()
     data class Bullet(val text: String) : MdLine()
+    data class Ordered(val prefix: String, val text: String) : MdLine()
     data class Plain(val text: String) : MdLine()
 }
 
 // ── Parser ───────────────────────────────────────────────
 
-private val ORDERED_LIST_RE = Regex("^\\d+\\.\\s.*")
+private val ORDERED_LIST_RE = Regex("^(\\d+\\.)\\s+(.*)$")
 private val IMAGE_INLINE_RE = Regex("""^!\[((?:\\.|[^\]])*)\]\((.+)\)\s*$""")
 private val TOGGLE_CHECK_RE = Regex("- \\[x\\]", RegexOption.IGNORE_CASE)
 private val IMAGE_WIKI_RE = Regex("""^!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]\s*$""")
@@ -361,9 +386,9 @@ fun parseLines(markdown: String): List<MdLine> {
                 result.add(MdLine.Bullet(trimmed.drop(2).trimStart()))
             }
             // 有序列表
-            trimmed.matches(ORDERED_LIST_RE) -> {
-                val text = trimmed.dropWhile { it != ' ' }.trimStart()
-                result.add(MdLine.Bullet(text))
+            ORDERED_LIST_RE.matchEntire(trimmed) != null -> {
+                val match = ORDERED_LIST_RE.matchEntire(trimmed)!!
+                result.add(MdLine.Ordered(prefix = match.groupValues[1], text = match.groupValues[2].trimStart()))
             }
             // 普通文本
             else -> result.add(MdLine.Plain(trimmed))
@@ -379,7 +404,24 @@ private data class TaskIndentEntry(
 
 // ── 编辑器中切换勾选 ────────────────────────────────────
 
-private val imageReader = BoundedLoader(timeoutMs = 3_000, capacity = 2)
+internal const val MAX_PREVIEW_IMAGE_EDGE_PX = 1920
+
+internal fun calculateInSampleSize(
+    rawWidth: Int,
+    rawHeight: Int,
+    maxEdgePx: Int = MAX_PREVIEW_IMAGE_EDGE_PX,
+): Int {
+    if (rawWidth <= 0 || rawHeight <= 0 || maxEdgePx <= 0) return 1
+    var sampleSize = 1
+    val longest = maxOf(rawWidth, rawHeight)
+    while (longest / sampleSize > maxEdgePx) {
+        sampleSize *= 2
+    }
+    return sampleSize
+}
+
+internal val previewImageReader = BoundedLoader(timeoutMs = 5_000, capacity = 2, queueCapacity = 32)
+private val imageReader = previewImageReader
 private data class ImageRead(val bitmap: android.graphics.Bitmap?)
 
 private fun resolveImagePaths(context: android.content.Context, image: MdLine.Image, vault: String?,
@@ -398,12 +440,28 @@ private fun resolveImagePaths(context: android.content.Context, image: MdLine.Im
 
 private fun decodeImageBitmap(context: android.content.Context, path: String): android.graphics.Bitmap? {
     if (SafVirtualPath.isSafPath(path)) {
-        val document = VaultStorage.documentForPath(context, path) ?: return null
+        val document = runCatching { VaultStorage.documentForPath(context, path) }.getOrNull() ?: return null
         return runCatching {
-            context.contentResolver.openInputStream(document.uri)?.use(BitmapFactory::decodeStream)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(document.uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return@runCatching null
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight)
+            }
+            context.contentResolver.openInputStream(document.uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, options)
+            }
         }.getOrNull()
     }
-    return runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight)
+        }
+        BitmapFactory.decodeFile(path, options)
+    }.getOrNull()
 }
 
 /** 在原始文本中切换指定位置的任务勾选状态，返回新文本 */

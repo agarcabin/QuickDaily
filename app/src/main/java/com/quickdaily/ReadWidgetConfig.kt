@@ -108,11 +108,11 @@ object ReadWidgetConfigStore {
 
     fun targetFilePath(context: Context, config: ReadWidgetConfig): String? {
         if (config.target == ReadWidgetTarget.CUSTOM) return customFilePath(context, config)
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val vault = VaultStoragePrefs.current(context).rootPath
         if (vault.isBlank()) return null
-        val diaryFolder = prefs.getString("diary_folder", "Daily").orEmpty()
-        val dateFormat = prefs.getString("date_format", "YYYY-MM-DD").orEmpty().ifBlank { "YYYY-MM-DD" }
+        val rules = ObsidianConfigSync.rules(context, vault)
+        val diaryFolder = rules.diaryFolder
+        val dateFormat = rules.dateFormat.ifBlank { "YYYY-MM-DD" }
         return VaultPathUtil.resolve(vault, VaultPathUtil.dailyRelativePath(diaryFolder, DateUtil.todayStr(dateFormat)))
     }
 

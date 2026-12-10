@@ -696,7 +696,7 @@ internal object FloatingNoteAppearance {
     fun refresh(context: Context) {
         context.sendBroadcast(Intent(ACTION_APPEARANCE_CHANGED).setPackage(context.packageName))
         if (FloatingNoteService.isWindowShowing) {
-            ContextCompat.startForegroundService(context, FloatingNoteService.refreshAppearanceIntent(context))
+            runCatching { context.startService(FloatingNoteService.refreshAppearanceIntent(context)) }
         }
     }
 }

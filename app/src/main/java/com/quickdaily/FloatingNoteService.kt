@@ -863,12 +863,7 @@ class FloatingNoteService : LocalizedLifecycleService() {
 
     private fun registerLocaleReceiver() {
         val filter = IntentFilter(LocaleRefreshCoordinator.ACTION_LOCALE_REFRESH)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(localeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(localeReceiver, filter)
-        }
+        ContextCompat.registerReceiver(this, localeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     private fun refreshLocaleSurfaces() {
@@ -937,7 +932,11 @@ class FloatingNoteService : LocalizedLifecycleService() {
 
     private fun refreshAppearance() {
         appearanceRefreshToken++
-        val view = overlayView ?: return
+        val view = overlayView
+        if (view == null) {
+            stopSelf()
+            return
+        }
         val params = windowParams ?: return
         params.alpha = FloatingNoteAppearance.alpha(this)
         runCatching { windowManager.updateViewLayout(view, params) }
