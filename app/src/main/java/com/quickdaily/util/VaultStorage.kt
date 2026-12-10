@@ -263,6 +263,7 @@ object VaultStoragePrefs {
                 .edit()
                 .putString(BACKEND_KEY, "saf")
                 .putBoolean("vault_explicit_saf", true)
+                .putBoolean("fas_compatibility_mode", true)
                 .putString(TREE_URI_KEY, uri.toString())
                 .putString(DISPLAY_NAME_KEY, name)
                 .putString("vault_path", rootPath)
@@ -430,7 +431,9 @@ object VaultStoragePrefs {
         if (info.displayName.isNotBlank()) return info.displayName
         return when (info.backend) {
             VaultBackend.FILE -> File(info.rootPath).name
-            VaultBackend.SAF -> DocumentFile.fromTreeUri(context, Uri.parse(info.treeUri))?.name.orEmpty()
+            VaultBackend.SAF -> runCatching {
+                DocumentFile.fromTreeUri(context, Uri.parse(info.treeUri))?.name.orEmpty()
+            }.getOrDefault("")
         }
     }
 
@@ -495,12 +498,19 @@ object VaultStorage {
         return readBytes(context, path)?.toString(Charsets.UTF_8)
     }
 
+    internal fun readText(context: Context, document: DocumentFile): String? {
+        return readBytes(context, document)?.toString(Charsets.UTF_8)
+    }
+
     internal fun readBytes(context: Context, path: String): ByteArray? {
         val document = documentForPath(context, path) ?: return null
-        return runCatching {
+        return readBytes(context, document)
+    }
+
+    private fun readBytes(context: Context, document: DocumentFile): ByteArray? =
+        runCatching {
             context.contentResolver.openInputStream(document.uri)?.use { it.readBytes() }
         }.getOrNull()
-    }
 
     /**
      * Legacy entry point retained for compatibility. It intentionally writes
@@ -560,20 +570,20 @@ object VaultStorage {
     internal fun deleteDocument(document: DocumentFile): Boolean = document.delete()
 
     internal fun exists(context: Context, path: String): Boolean =
-        documentForPath(context, path)?.exists() == true
+        runCatching { documentForPath(context, path)?.exists() == true }.getOrDefault(false)
 
     internal fun canWrite(context: Context, path: String): Boolean =
-        documentForPath(context, path)?.canWrite() == true
+        runCatching { documentForPath(context, path)?.canWrite() == true }.getOrDefault(false)
 
     internal fun isDirectory(context: Context, path: String): Boolean =
-        documentForPath(context, path)?.isDirectory == true
+        runCatching { documentForPath(context, path)?.isDirectory == true }.getOrDefault(false)
 
     internal fun lastModified(context: Context, path: String): Long =
-        documentForPath(context, path)?.lastModified() ?: 0L
+        runCatching { documentForPath(context, path)?.lastModified() ?: 0L }.getOrDefault(0L)
 
-    internal fun fingerprint(context: Context, path: String): FileFingerprint? {
-        val document = documentForPath(context, path) ?: return FileFingerprint(false, 0L, "", 0L)
-        return runCatching {
+    internal fun fingerprint(context: Context, path: String): FileFingerprint? =
+        runCatching {
+            val document = documentForPath(context, path) ?: return@runCatching FileFingerprint(false, 0L, "", 0L)
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             var length = 0L
             context.contentResolver.openInputStream(document.uri)?.use { input ->
@@ -584,7 +594,7 @@ object VaultStorage {
                     length += read
                     digest.update(buffer, 0, read)
                 }
-            } ?: return null
+            } ?: return@runCatching null
             FileFingerprint(
                 exists = true,
                 length = length,
@@ -595,7 +605,6 @@ object VaultStorage {
                 }.getOrNull() ?: document.uri.toString(),
             )
         }.getOrNull()
-    }
 
     fun listMarkdownFiles(context: Context, rootPath: String, recursive: Boolean): List<VaultFileMetadata> {
         val saf = SafVirtualPath.parse(rootPath)

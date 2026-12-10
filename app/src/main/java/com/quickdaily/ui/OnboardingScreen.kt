@@ -135,13 +135,15 @@ fun OnboardingScreen(
         if (path.isBlank()) return
         detectionMessage = context.getString(com.quickdaily.R.string.qd_onboarding_reading_config)
         val detection = try {
-            appState.updateConfig { current -> current.copy(vaultPath = path) }
+            appState.updateConfig { current ->
+                current.copy(
+                    vaultPath = path,
+                    fasCompatibilityMode = if (com.quickdaily.util.SafVirtualPath.isSafPath(path)) true else current.fasCompatibilityMode,
+                )
+            }
             val synced = appState.syncObsidianConfig()
             val daily = synced.takeIf { it.dailyLoaded || it.appLoaded }
-            val manageFiles = PermissionPolicy.all().firstOrNull { it.id == PermissionPolicy.MANAGE_FILES_ID }
-            val permissionMissing = manageFiles?.let {
-                safePermissionStatus(context, it) == PermissionStatus.NOT_GRANTED
-            } == true
+            val permissionMissing = !onboardingStoragePermissionGranted(context)
             daily to permissionMissing
         } catch (error: CancellationException) {
             throw error
@@ -169,7 +171,12 @@ fun OnboardingScreen(
             if (path == null) {
                 detectionMessage = context.getString(com.quickdaily.R.string.qd_vault_local_unavailable)
             } else {
-                appState.updateConfig { current -> current.copy(vaultPath = path) }
+                appState.updateConfig { current ->
+                    current.copy(
+                        vaultPath = path,
+                        fasCompatibilityMode = if (com.quickdaily.util.SafVirtualPath.isSafPath(path)) true else current.fasCompatibilityMode,
+                    )
+                }
                 appState.loadEditorTarget(appState.editorTargetRelativePath.value)
                 detectObsidian(path)
             }
@@ -464,12 +471,29 @@ private fun WelcomePage() {
     )
 }
 
+internal fun onboardingVaultDisplayText(
+    vaultPath: String,
+    visibleLocalPath: String,
+    safDisplayName: String,
+): String {
+    if (vaultPath.isBlank()) return ""
+    return visibleLocalPath.ifBlank { safDisplayName }.ifBlank { vaultPath }
+}
+
 @Composable
 private fun VaultPage(
     config: DiaryConfig, message: String, onPickVault: () -> Unit,
     useSaf: Boolean, onUseSafChange: (Boolean) -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val safModeLabel = stringResource(com.quickdaily.R.string.qd_vault_saf_mode)
+    val vaultDisplayText = remember(config.vaultPath) {
+        onboardingVaultDisplayText(
+            vaultPath = config.vaultPath,
+            visibleLocalPath = VaultStoragePrefs.visibleLocalPath(config.vaultPath),
+            safDisplayName = VaultStoragePrefs.displayName(context),
+        )
+    }
     OnboardingHeader(
         Icons.Default.FolderOpen,
         stringResource(com.quickdaily.R.string.qd_onboarding_vault_title),
@@ -482,7 +506,7 @@ private fun VaultPage(
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(com.quickdaily.R.string.qd_onboarding_current_vault), style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
-                value = VaultStoragePrefs.visibleLocalPath(config.vaultPath), onValueChange = {}, readOnly = true,
+                value = vaultDisplayText, onValueChange = {}, readOnly = true,
                 label = { Text(stringResource(com.quickdaily.R.string.qd_settings_vault_path)) },
                 placeholder = { Text("/storage/emulated/0/Documents/Vault") },
                 modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 3, enabled = !useSaf,
