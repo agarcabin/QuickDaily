@@ -39,7 +39,29 @@ object EditorMediaUtil {
             customNamingFormat = prefs.getString("image_custom_naming_format", "").orEmpty(),
             sourceNote = source,
         ) ?: return null
-        return ObsidianLinkPolicy.link(source, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vault))
+        return ObsidianLinkPolicy.safeLink(source, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vault))
+    }
+
+    internal fun buildTargetMediaLink(
+        vaultPath: String,
+        targetPath: String?,
+        rules: ObsidianRules,
+        todayDate: String,
+        fileName: String,
+        knownPaths: Collection<String>? = null,
+    ): Pair<String, String>? {
+        val sourceNote = if (targetPath.isNullOrBlank()) {
+            com.quickdaily.util.VaultPathUtil.dailyRelativePath(rules.diaryFolder, todayDate)
+        } else {
+            com.quickdaily.util.VaultPathUtil.relativePath(vaultPath, targetPath)
+                ?: ObsidianLinkPolicy.normalize(targetPath)?.takeIf(String::isNotBlank)
+                ?: return null
+        }
+        val directory = ObsidianLinkPolicy.attachmentDirectory(rules.attachmentFolder, sourceNote) ?: return null
+        val safeName = ImageUtil.sanitizeFileName(fileName)
+        val relativePath = if (directory.isNotEmpty()) "$directory/$safeName" else safeName
+        val link = ObsidianLinkPolicy.safeLink(sourceNote, relativePath, rules, knownPaths = knownPaths)
+        return relativePath to link
     }
 
     fun audioLinkForRelativePath(relativePath: String): String =

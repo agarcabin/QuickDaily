@@ -9,10 +9,12 @@ import com.quickdaily.util.VaultStorage
 import com.quickdaily.util.FileUtil
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,16 +49,15 @@ object WikilinkIndexRepository {
     private const val TYPE_ALIAS = "A"
     private const val TYPE_TAG = "T"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val state = MutableStateFlow(WikilinkIndexState())
-    private val activeJob = AtomicReference<Job?>(null)
+    private val coordinator = WikilinkIndexCoordinator(scope)
 
-    val indexState: StateFlow<WikilinkIndexState> = state.asStateFlow()
+    val indexState: StateFlow<WikilinkIndexState> = coordinator.indexState
 
     /** Load the cached index, or perform the first full scan for this vault. */
     fun ensureIndexed(context: Context, rootPath: String) {
         val root = rootPath.trim()
         if (root.isBlank()) return
-        val current = state.value
+        val current = indexState.value
         if (current.rootPath == root && (current.loading || current.indexed)) return
         // A changed vault path is a new configuration and must be scanned now.
         // Only the initial app process can restore a matching persisted cache.
@@ -68,10 +69,12 @@ object WikilinkIndexRepository {
     fun refresh(context: Context, rootPath: String) {
         val root = rootPath.trim()
         if (root.isBlank()) {
-            state.value = WikilinkIndexState(
-                rootPath = root,
-                indexed = true,
-                error = LocaleController.localizedContext(context).getString(R.string.qd_editor_vault_path_required),
+            coordinator.setState(
+                WikilinkIndexState(
+                    rootPath = root,
+                    indexed = true,
+                    error = LocaleController.localizedContext(context).getString(R.string.qd_editor_vault_path_required),
+                ),
             )
             return
         }
@@ -79,33 +82,14 @@ object WikilinkIndexRepository {
     }
 
     private fun refreshInternal(context: Context, root: String, force: Boolean) {
-        synchronized(this) {
-            val current = state.value
-            if (!force && current.rootPath == root && (current.loading || current.indexed)) return
-            activeJob.get()?.cancel()
-            state.value = WikilinkIndexState(rootPath = root, loading = true)
-            activeJob.set(scope.launch {
-                val result = runCatching {
-                    if (!force) readCache(context, root) ?: scan(context, root).also { writeCache(context, root, it) }
-                    else scan(context, root).also { writeCache(context, root, it) }
-                }
-                val next = result.fold(
-                    onSuccess = { scanResult -> scanResult.toState(root) },
-                    onFailure = { error ->
-                        WikilinkIndexState(
-                            rootPath = root,
-                            indexed = false,
-                            error = error.message ?: LocaleController.localizedContext(context)
-                                .getString(R.string.qd_settings_index_failed),
-                        )
-                    },
-                )
-                state.value = next
-            })
+        val fallbackError = LocaleController.localizedContext(context).getString(R.string.qd_settings_index_failed)
+        coordinator.refresh(root = root, force = force, fallbackError = fallbackError) {
+            if (!force) readCache(context, root) ?: scan(context, root).also { writeCache(context, root, it) }
+            else scan(context, root).also { writeCache(context, root, it) }
         }
     }
 
-    private data class ScanResult(
+    internal data class ScanResult(
         val entries: List<String>,
         val aliases: List<WikilinkAlias>,
         val tags: List<String>,
@@ -251,4 +235,61 @@ object WikilinkIndexRepository {
 
     private fun decode(value: String): String =
         runCatching { String(Base64.decode(value, Base64.NO_WRAP), Charsets.UTF_8) }.getOrDefault("")
+}
+
+internal class WikilinkIndexCoordinator(
+    private val scope: CoroutineScope,
+) {
+    private val lock = Any()
+    private val state = MutableStateFlow(WikilinkIndexState())
+    private val activeJob = AtomicReference<Job?>(null)
+    private var activeGeneration = 0L
+
+    val indexState: StateFlow<WikilinkIndexState> = state.asStateFlow()
+
+    fun setState(next: WikilinkIndexState) {
+        synchronized(lock) {
+            activeGeneration += 1L
+            activeJob.getAndSet(null)?.cancel()
+            state.value = next
+        }
+    }
+
+    fun refresh(
+        root: String,
+        force: Boolean,
+        fallbackError: String,
+        scanAction: suspend () -> WikilinkIndexRepository.ScanResult,
+    ): Job? {
+        synchronized(lock) {
+            val current = state.value
+            if (!force && current.rootPath == root && (current.loading || current.indexed)) return null
+            activeGeneration += 1L
+            val generation = activeGeneration
+            activeJob.get()?.cancel()
+            state.value = WikilinkIndexState(rootPath = root, loading = true)
+            val job = scope.launch {
+                val next = try {
+                    val scanResult = scanAction()
+                    coroutineContext.ensureActive()
+                    scanResult.toState(root)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    WikilinkIndexState(
+                        rootPath = root,
+                        indexed = false,
+                        error = error.message ?: fallbackError,
+                    )
+                }
+                synchronized(lock) {
+                    if (generation == activeGeneration) {
+                        state.value = next
+                    }
+                }
+            }
+            activeJob.set(job)
+            return job
+        }
+    }
 }

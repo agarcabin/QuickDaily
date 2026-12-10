@@ -151,6 +151,19 @@ object ObsidianLinkPolicy {
         }
     }
 
+    fun safeLink(
+        sourceNote: String,
+        target: String,
+        rules: ObsidianRules,
+        embed: Boolean = true,
+        label: String = target.substringAfterLast('/').substringBeforeLast('.'),
+        knownPaths: Collection<String>? = null,
+    ): String = runCatching {
+        link(sourceNote, target, rules, embed, label, knownPaths)
+    }.getOrElse {
+        link(sourceNote, target, rules.copy(markdownLinks = true), embed, label, knownPaths)
+    }
+
     fun encode(path: String): String = path.split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
     fun decode(path: String): String? = runCatching { URLDecoder.decode(path.replace("+", "%2B"), "UTF-8") }.getOrNull()
 

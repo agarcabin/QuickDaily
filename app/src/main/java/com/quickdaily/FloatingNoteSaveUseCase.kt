@@ -139,7 +139,7 @@ class FloatingNoteSaveUseCase(private val context: Context) {
             if (relPath.isNullOrBlank()) {
                 return@withContext FloatingNoteSaveResult.Failed(UiText.Resource(R.string.qd_editor_attachment_save_failed))
             }
-            val link = ObsidianLinkPolicy.link(sourceNote, relPath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
+            val link = ObsidianLinkPolicy.safeLink(sourceNote, relPath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
             resolvedLine = resolvedLine.replace("![[${uri}]]", link).replace(uri.toString(), relPath)
         }
 
@@ -150,7 +150,7 @@ class FloatingNoteSaveUseCase(private val context: Context) {
                     selectedImages,
                     vaultPath,
                     rules.attachmentFolder,
-                    prefs.getString("image_naming_format", "timestamp_ext").orEmpty(),
+                    prefs.getString("image_naming_format", "timestamp_original").orEmpty(),
                     if (rules.markdownLinks) "described" else "obsidian_wikilink",
                     prefs.getString("image_custom_naming_format", "").orEmpty(),
                     sourceNote = sourceNote, rules = rules,

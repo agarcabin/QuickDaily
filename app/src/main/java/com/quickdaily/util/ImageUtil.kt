@@ -16,6 +16,28 @@ object ImageUtil {
 
     private val TIMESTAMP_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss")
     private const val ATTACHMENT_LEDGER_PREFS = "QuickDailyAttachmentLedger"
+    private val UNSAFE_FILE_NAME_CHARS = Regex("[\\u0000-\\u001f<>:\"/\\\\|?*#\\[\\]^]")
+    private const val MAX_UNIQUE_SUFFIX_ATTEMPTS = 100
+
+    internal fun sanitizeFileNamePart(raw: String, fallback: String = "image"): String =
+        raw.replace(UNSAFE_FILE_NAME_CHARS, "_")
+            .trim()
+            .trim('.')
+            .ifBlank { fallback }
+
+    internal fun sanitizeFileName(fileName: String, fallbackBase: String = "image"): String {
+        val leaf = fileName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val dotIndex = leaf.lastIndexOf('.')
+        if (dotIndex <= 0 || dotIndex == leaf.lastIndex) {
+            return sanitizeFileNamePart(leaf, fallbackBase)
+        }
+        val base = sanitizeFileNamePart(leaf.substring(0, dotIndex), fallbackBase)
+        val ext = leaf.substring(dotIndex + 1)
+            .replace(UNSAFE_FILE_NAME_CHARS, "_")
+            .trim()
+            .trim('.')
+        return if (ext.isBlank()) base else "$base.$ext"
+    }
 
     /**
      * 根据命名格式生成图片文件名。
@@ -25,12 +47,17 @@ object ImageUtil {
      */
     fun generateFileName(format: String, displayName: String, extension: String, customPattern: String = ""): String {
         val ts = LocalDateTime.now().format(TIMESTAMP_FMT)
-        return when (format) {
-            "timestamp_ext" -> "$ts$extension"
-            "timestamp_original" -> "${ts}_${displayName}$extension"
-            "original" -> "${displayName}$extension"
+        val safeDisplayName = sanitizeFileNamePart(displayName, "image")
+        val cleanExt = extension.trim().removePrefix(".")
+            .replace(UNSAFE_FILE_NAME_CHARS, "_")
+            .trim('.')
+        val safeExt = if (cleanExt.isBlank()) "" else ".$cleanExt"
+        val rawName = when (format) {
+            "timestamp_ext" -> "$ts$safeExt"
+            "timestamp_original" -> "${ts}_${safeDisplayName}$safeExt"
+            "original" -> "${safeDisplayName}$safeExt"
             "custom" -> {
-                if (customPattern.isBlank()) "${ts}_${displayName}$extension"
+                if (customPattern.isBlank()) "${ts}_${safeDisplayName}$safeExt"
                 else {
                     var result = customPattern
                     // Replace timestamp pattern tokens with actual values
@@ -43,13 +70,14 @@ object ImageUtil {
                     result = result.replace("ss", now.format(java.time.format.DateTimeFormatter.ofPattern("ss")))
                     result = result.replace("SSS", now.format(java.time.format.DateTimeFormatter.ofPattern("SSS")))
                     // Replace placeholders
-                    result = result.replace("{filename}", displayName)
-                    result = result.replace("{ext}", extension)
+                    result = result.replace("{filename}", safeDisplayName)
+                    result = result.replace("{ext}", safeExt)
                     result
                 }
             }
-            else -> "$ts$extension"
+            else -> "$ts$safeExt"
         }
+        return sanitizeFileName(rawName, safeDisplayName)
     }
 
     /**
@@ -163,23 +191,16 @@ object ImageUtil {
             val dir = ObsidianLinkPolicy.attachmentDirectory(storagePath, source) ?: return null
             val ledgerKey = attachmentLedgerKey(vaultPath, sourceUri.toString(), dir)
             val ledger = context.getSharedPreferences(ATTACHMENT_LEDGER_PREFS, Context.MODE_PRIVATE)
-            val relativePath = ledger.getString(ledgerKey, null) ?: run {
-                val fileName = generateFileName(namingFormat, displayName, ext, customNamingFormat)
-                if (dir.isNotEmpty()) "$dir/$fileName" else fileName
-            }
-            val destinationPath = VaultPathUtil.resolve(vaultPath, relativePath) ?: return null
-            val copied = if (SafVirtualPath.isSafPath(destinationPath)) {
-                VaultStorage.copyUriToPath(context, sourceUri, destinationPath)
-            } else {
-                val bytes = context.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
-                    ?: return null
-                FileUtil.saveBytesResult(
-                    path = destinationPath,
-                    bytes = bytes,
-                    rejectDifferentExisting = true,
-                ).succeeded
-            }
-            if (!copied) return null
+            val bytes = context.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
+                ?: return null
+            val requestedFileName = generateFileName(namingFormat, displayName, ext, customNamingFormat)
+            val relativePath = saveUniqueBytesToVault(
+                vaultPath = vaultPath,
+                directory = dir,
+                fileName = requestedFileName,
+                bytes = bytes,
+                existingRelativePath = ledger.getString(ledgerKey, null),
+            ) ?: return null
             ledger.edit().putString(ledgerKey, relativePath).apply()
             ObsidianFileIndex.added(vaultPath, relativePath)
             // 返回相对路径
@@ -211,26 +232,20 @@ object ImageUtil {
             )
             val ledger = StorageContextHolder.get()
                 ?.getSharedPreferences(ATTACHMENT_LEDGER_PREFS, Context.MODE_PRIVATE)
-            val relativePath = ledger?.getString(ledgerKey, null) ?: run {
-                val fileName = generateFileName(
-                    namingFormat,
-                    sourceFile.nameWithoutExtension,
-                    ext,
-                    customNamingFormat,
-                )
-                if (dir.isNotEmpty()) "$dir/$fileName" else fileName
-            }
-            val destinationPath = VaultPathUtil.resolve(vaultPath, relativePath) ?: return null
-            val copied = if (SafVirtualPath.isSafPath(destinationPath)) {
-                VaultStorage.copyLocalFileToPath(nullSafeContext(), sourceFile, destinationPath)
-            } else {
-                FileUtil.saveBytesResult(
-                    path = destinationPath,
-                    bytes = sourceFile.readBytes(),
-                    rejectDifferentExisting = true,
-                ).succeeded
-            }
-            if (!copied) return null
+            val requestedFileName = generateFileName(
+                namingFormat,
+                sourceFile.nameWithoutExtension,
+                ext,
+                customNamingFormat,
+            )
+            val bytes = sourceFile.readBytes()
+            val relativePath = saveUniqueBytesToVault(
+                vaultPath = vaultPath,
+                directory = dir,
+                fileName = requestedFileName,
+                bytes = bytes,
+                existingRelativePath = ledger?.getString(ledgerKey, null),
+            ) ?: return null
             ledger?.edit()?.putString(ledgerKey, relativePath)?.apply()
             ObsidianFileIndex.added(vaultPath, relativePath)
             relativePath
@@ -260,11 +275,55 @@ object ImageUtil {
         ObsidianFileIndex.request(context, vaultPath)
         val links = uris.map { uri ->
             val relPath = copyToVault(context, uri, vaultPath, effective.attachmentFolder, namingFormat, linkFormat, customNamingFormat, source)
-            relPath?.let { runCatching { ObsidianLinkPolicy.link(source, it, effective,
-                label = if (!state.appLoaded && linkFormat == "bare") "" else it.substringAfterLast('/').substringBeforeLast('.'),
-                knownPaths = ObsidianFileIndex.paths(vaultPath)) }.getOrNull() }
+            relPath?.let {
+                runCatching {
+                    ObsidianLinkPolicy.safeLink(
+                        source,
+                        it,
+                        effective,
+                        label = if (!state.appLoaded && linkFormat == "bare") "" else it.substringAfterLast('/').substringBeforeLast('.'),
+                        knownPaths = ObsidianFileIndex.paths(vaultPath),
+                    )
+                }.getOrNull()
+            }
         }
         return if (links.all { it != null }) links.filterNotNull() else emptyList()
+    }
+
+    internal fun saveUniqueBytesToVault(
+        vaultPath: String,
+        directory: String,
+        fileName: String,
+        bytes: ByteArray,
+        existingRelativePath: String? = null,
+    ): String? {
+        if (!existingRelativePath.isNullOrBlank()) {
+            val destinationPath = VaultPathUtil.resolve(vaultPath, existingRelativePath) ?: return null
+            val result = FileUtil.saveBytesResult(
+                path = destinationPath,
+                bytes = bytes,
+                rejectDifferentExisting = true,
+            )
+            if (result.succeeded) return existingRelativePath
+            if (result.status != FileSaveStatus.CONFLICT) return null
+        }
+        val safeName = sanitizeFileName(fileName)
+        val dotIndex = safeName.lastIndexOf('.')
+        val base = if (dotIndex > 0) safeName.substring(0, dotIndex) else safeName
+        val ext = if (dotIndex > 0) safeName.substring(dotIndex) else ""
+        for (attempt in 0 until MAX_UNIQUE_SUFFIX_ATTEMPTS) {
+            val candidateName = if (attempt == 0) safeName else "${base}_$attempt$ext"
+            val relativePath = if (directory.isNotEmpty()) "$directory/$candidateName" else candidateName
+            val destinationPath = VaultPathUtil.resolve(vaultPath, relativePath) ?: return null
+            val result = FileUtil.saveBytesResult(
+                path = destinationPath,
+                bytes = bytes,
+                rejectDifferentExisting = true,
+            )
+            if (result.succeeded) return relativePath
+            if (result.status != FileSaveStatus.CONFLICT) return null
+        }
+        return null
     }
 
     private fun attachmentLedgerKey(vaultPath: String, source: String, directory: String): String =
