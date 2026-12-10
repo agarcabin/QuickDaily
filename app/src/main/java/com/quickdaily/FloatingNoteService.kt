@@ -149,6 +149,7 @@ class FloatingNoteService : LocalizedLifecycleService() {
                 ensureOverlay()
             }
             else -> {
+                ObsidianConfigSync.refreshAsync(this)
                 val request = requestFromIntent(intent)
                 activeRequestId = request.requestId
                 FloatingNoteTiming.begin(request.requestId, request.source)

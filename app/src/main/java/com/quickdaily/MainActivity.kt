@@ -318,8 +318,8 @@ class MainActivity : LocalizedComponentActivity() {
             android.widget.Toast.makeText(this, getString(R.string.qd_main_share_setup_required), android.widget.Toast.LENGTH_LONG).show()
             return
         }
-        val shareRules = ObsidianConfigSync.rules(this, vaultPath)
         lifecycleScope.launch(Dispatchers.IO) {
+            val shareRules = ObsidianConfigSync.freshRules(this@MainActivity, vaultPath)
             val result = SharedDocumentImporter.import(
                 context = this@MainActivity,
                 uris = uris,
@@ -449,14 +449,13 @@ class MainActivity : LocalizedComponentActivity() {
             android.widget.Toast.makeText(this, getString(R.string.qd_main_vault_required), android.widget.Toast.LENGTH_SHORT).show()
             return
         }
-        val storagePath = prefs.getString("image_storage_path", "") ?: ""
         val namingFormat = prefs.getString("image_naming_format", "timestamp_original") ?: "timestamp_original"
         val linkFormat = prefs.getString("image_link_format", "described") ?: "described"
         val customNamingFormat = prefs.getString("image_custom_naming_format", "") ?: ""
-        val shareRules = ObsidianConfigSync.rules(this, vaultPath)
-        val diaryFolder = shareRules.diaryFolder
-        val dateFormat = shareRules.dateFormat
         lifecycleScope.launch(Dispatchers.IO) {
+            val shareRules = ObsidianConfigSync.freshRules(this@MainActivity, vaultPath)
+            val diaryFolder = shareRules.diaryFolder
+            val dateFormat = shareRules.dateFormat
             val d = com.quickdaily.util.DateUtil.todayStr(dateFormat)
             val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, d))
             if (path == null) {
@@ -469,7 +468,7 @@ class MainActivity : LocalizedComponentActivity() {
                 this@MainActivity,
                 uris,
                 vaultPath,
-                storagePath,
+                shareRules.attachmentFolder,
                 namingFormat,
                 linkFormat,
                 customNamingFormat,

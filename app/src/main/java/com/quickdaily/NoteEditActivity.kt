@@ -865,6 +865,7 @@ class NoteEditActivity : LocalizedComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        ObsidianConfigSync.refreshAsync(this)
         intent.sourceBounds?.let { sourceBounds = Rect(it) }
         if (intent.getBooleanExtra(EXTRA_FULLSCREEN, false)) {
             BetaLogger.log("FloatingNote/Fullscreen", "activity reused fullscreen request")

@@ -334,17 +334,18 @@ fun EditorScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
             val mimeType = context.contentResolver.getType(uri) ?: "*/*"
+            val rules = com.quickdaily.ObsidianConfigSync.freshRules(context, config.vaultPath)
+            val source = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value, rules)
             val link = if (mimeType.startsWith("image/")) {
                 val links = ImageUtil.processImages(
                     context, listOf(uri), config.vaultPath,
-                    config.imageStoragePath, config.imageNamingFormat,
+                    rules.attachmentFolder, config.imageNamingFormat,
                     config.imageLinkFormat, config.imageCustomNamingFormat,
-                    sourceNote = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value),
+                    sourceNote = source,
+                    rules = rules,
                 )
                 links.firstOrNull() ?: return@launch
             } else {
-                val rules = com.quickdaily.ObsidianConfigSync.rules(context, config.vaultPath)
-                val source = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value, rules)
                 val relativePath = com.quickdaily.util.ImageUtil.copyToVault(
                     context = context,
                     sourceUri = uri,

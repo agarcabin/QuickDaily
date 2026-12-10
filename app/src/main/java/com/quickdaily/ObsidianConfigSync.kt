@@ -20,8 +20,9 @@ data class ObsidianSyncState(
 /** Shared by all entry points. Only cached preferences are accessed on the UI thread. */
 object ObsidianConfigSync {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val reader = BoundedLoader(timeoutMs = 3_000, capacity = 4)
+    private val reader = BoundedLoader(timeoutMs = 5_000, capacity = 4)
     private val pending = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val lastCheckedMtime = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
     private const val CACHE = "QuickDailyObsidianConfig"
     private const val OWNER = "obsidian_rules_vault"
 
@@ -65,6 +66,53 @@ object ObsidianConfigSync {
     }
 
     fun rules(context: Context, vault: String = VaultStoragePrefs.current(context).rootPath): ObsidianRules = state(context, vault).rules
+
+    /**
+     * IO-safe rule lookup: refreshes Obsidian config synchronously if app.json
+     * has not been loaded yet or its on-disk modification timestamp changed
+     * since the last sync, preventing stale root fallback on quick-capture or share.
+     */
+    fun freshRules(context: Context, vault: String = VaultStoragePrefs.current(context).rootPath): ObsidianRules {
+        val currentState = state(context, vault)
+        if (vault.isBlank()) return currentState.rules
+        val prefs = context.getSharedPreferences("QuickDaily", 0)
+        val id = identity(prefs, vault)
+        val (dailyPath, appPath) = resolveConfigPaths(context, prefs, vault)
+        val currentMtimes = FileUtil.lastModified(dailyPath) to FileUtil.lastModified(appPath)
+        val previousMtimes = lastCheckedMtime[id]
+        val shouldRefresh = !currentState.appLoaded || previousMtimes == null || previousMtimes != currentMtimes
+        if (!shouldRefresh) return currentState.rules
+        return runCatching { runBlocking { refresh(context).rules } }.getOrElse { currentState.rules }
+    }
+
+    internal fun deriveSiblingAppJsonPath(selectedDailyPath: String): String? {
+        val clean = selectedDailyPath.trim().replace('\\', '/').trimEnd('/')
+        if (clean.isBlank()) return null
+        val parent = clean.substringBeforeLast('/', "")
+        if (parent.isBlank()) return null
+        return "$parent/app.json"
+    }
+
+    private fun resolveConfigPaths(context: Context, prefs: SharedPreferences, vault: String): Pair<String, String> {
+        val folder = configFolder(prefs)
+        val defaultDaily = VaultPathUtil.resolve(vault, "$folder/daily-notes.json").orEmpty()
+        val selected = prefs.getString("obsidian_config_uri", "").orEmpty()
+            .takeIf { prefs.getBoolean("use_custom_obsidian_config_path", false) }
+            ?.takeIf(String::isNotBlank)
+        val dailyPath = selected ?: defaultDaily
+        val defaultApp = VaultPathUtil.resolve(vault, "$folder/app.json").orEmpty()
+        val appPath = if (selected != null && folder == ".obsidian" && (defaultApp.isBlank() || !FileUtil.exists(defaultApp))) {
+            val resolvedSelected = runCatching {
+                val uri = Uri.parse(selected)
+                VaultStoragePrefs.virtualPathForDocumentUri(context, vault, uri)
+                    ?: UriUtil.documentUriToPath(context, uri)
+            }.getOrNull()
+            resolvedSelected?.let(::deriveSiblingAppJsonPath)?.takeIf { it.isNotBlank() } ?: defaultApp
+        } else {
+            defaultApp
+        }
+        return dailyPath to appPath
+    }
 
     fun sourceNote(context: Context, vault: String, target: String? = null, rules: ObsidianRules = rules(context, vault)): String {
         if (target.isNullOrBlank()) return VaultPathUtil.dailyRelativePath(rules.diaryFolder, DateUtil.todayStr(rules.dateFormat))
@@ -146,11 +194,8 @@ object ObsidianConfigSync {
         val vault = VaultStoragePrefs.current(context).rootPath
         val id = identity(prefs, vault)
         if (vault.isBlank()) return@withContext state(context, vault)
-        val folder = configFolder(prefs)
-        val defaultDaily = VaultPathUtil.resolve(vault, "$folder/daily-notes.json").orEmpty()
-        val selected = prefs.getString("obsidian_config_uri", "").orEmpty().takeIf { prefs.getBoolean("use_custom_obsidian_config_path", false) }
-        val dailyPath = selected?.takeIf(String::isNotBlank) ?: defaultDaily
-        val appPath = VaultPathUtil.resolve(vault, "$folder/app.json").orEmpty()
+        val (dailyPath, appPath) = resolveConfigPaths(context, prefs, vault)
+        val observedMtimes = FileUtil.lastModified(dailyPath) to FileUtil.lastModified(appPath)
         data class Read(val raw: String? = null, val status: String = "unavailable")
         fun read(path: String): Read = try {
             reader.load("config:$path", path) {
@@ -181,6 +226,7 @@ object ObsidianConfigSync {
                 dailyPath, appPath, dailyRead.status, appRead.status)
             // A late read must not repopulate the current vault's global preferences.
             if (identity(prefs, VaultStoragePrefs.current(context).rootPath) == id) {
+                lastCheckedMtime[id] = observedMtimes
                 context.getSharedPreferences(CACHE, 0).edit().putString(key(id), encode(result)).apply()
                 val r = result.rules
                 val existingLinkFormat = prefs.getString("image_link_format", "described").orEmpty()

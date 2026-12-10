@@ -149,15 +149,18 @@ object WikilinkIndexRepository {
                 ),
             )
         }
+        return scanPhysicalDirectory(root)
+    }
 
+    internal fun scanPhysicalDirectory(root: File): ScanResult {
         val entries = mutableListOf<String>()
         val aliases = mutableListOf<WikilinkAlias>()
         val tags = linkedSetOf<String>()
         root.walkTopDown()
             .maxDepth(MAX_SCAN_DEPTH)
-            .onEnter { !it.isHidden }
+            .onEnter { it == root || (!it.isHidden && !it.name.startsWith(".")) }
             .filter { file ->
-                file.isFile && !file.isHidden && file.extension.equals("md", ignoreCase = true)
+                file.isFile && !file.isHidden && !file.name.startsWith(".") && file.extension.equals("md", ignoreCase = true)
             }
             .forEach { file ->
                 runCatching {

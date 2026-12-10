@@ -15,10 +15,37 @@ object ObsidianFileIndex {
     private val checkedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val _entries = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     val entries = _entries.asStateFlow()
+    private val _recentAdded = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    private val _lookupEntries = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val lookupEntries = _lookupEntries.asStateFlow()
 
     fun paths(vault: String): List<String>? = _entries.value[vault]
+
+    fun lookupPaths(vault: String): List<String> = _lookupEntries.value[vault].orEmpty()
+
     fun added(vault: String, relative: String) {
-        _entries.update { map -> map[vault]?.let { map + (vault to (it + relative).distinct()) } ?: map }
+        if (vault.isBlank() || relative.isBlank()) return
+        _recentAdded.update { map ->
+            val current = map[vault].orEmpty()
+            if (relative in current) map else map + (vault to (current + relative))
+        }
+        _entries.update { map ->
+            map[vault]?.let { current ->
+                if (relative in current) map else map + (vault to (current + relative))
+            } ?: map
+        }
+        _lookupEntries.update { map ->
+            val current = map[vault].orEmpty()
+            if (relative in current) map else map + (vault to (current + relative))
+        }
+    }
+
+    internal fun clearForTest() {
+        active.clear()
+        checkedAt.clear()
+        _entries.value = emptyMap()
+        _recentAdded.value = emptyMap()
+        _lookupEntries.value = emptyMap()
     }
 
     fun request(context: Context, vault: String) {
@@ -27,7 +54,9 @@ object ObsidianFileIndex {
         scope.launch {
             try {
                 val paths = reader.load("attachment-index:$vault", vault) { scan(app, vault) }
-                _entries.update { it + (vault to paths) }
+                val merged = (paths + _recentAdded.value[vault].orEmpty()).distinct()
+                _entries.update { it + (vault to merged) }
+                _lookupEntries.update { it + (vault to merged) }
                 checkedAt[vault] = System.nanoTime()
             } catch (error: Exception) {
                 BetaLogger.logException("ObsidianIndex", "index_unavailable", error)

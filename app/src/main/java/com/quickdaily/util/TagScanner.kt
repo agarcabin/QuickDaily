@@ -80,10 +80,9 @@ object TagScanner {
         val tags = linkedSetOf<String>()
         val mdFiles = vaultDir.walkTopDown()
             .maxDepth(MAX_SCAN_DEPTH)
+            .onEnter { it == vaultDir || (!it.isHidden && !it.name.startsWith(".")) }
             .filter { file ->
-                if (file.isHidden) return@filter false
-                if (file.parent?.let { File(it).isHidden } == true) return@filter false
-                file.isFile && file.name.endsWith(".md", ignoreCase = true)
+                file.isFile && !file.isHidden && !file.name.startsWith(".") && file.name.endsWith(".md", ignoreCase = true)
             }
             .toList()
 

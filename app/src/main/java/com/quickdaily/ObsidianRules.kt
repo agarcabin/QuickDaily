@@ -52,7 +52,7 @@ internal object ObsidianRulesParser {
     fun app(raw: String, previous: ObsidianRules): ObsidianRulesRead = parse(raw, previous, false)
 
     private fun parse(raw: String, previous: ObsidianRules, daily: Boolean): ObsidianRulesRead {
-        val obj = json.parseToJsonElement(raw) as? JsonObject ?: error("config_not_object")
+        val obj = json.parseToJsonElement(raw.removePrefix("\uFEFF")) as? JsonObject ?: error("config_not_object")
         val invalid = mutableListOf<String>()
         fun text(key: String, default: String, old: String, valid: (String) -> Boolean = { true }): String {
             if (!obj.containsKey(key)) return default
@@ -73,10 +73,20 @@ internal object ObsidianRulesParser {
                 (obj["useMarkdownLinks"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
                     ?: previous.markdownLinks.also { invalid += "useMarkdownLinks" }
             }
+            val normalizedAttachment = if (!obj.containsKey("attachmentFolderPath")) {
+                "/"
+            } else {
+                val rawValue = (obj["attachmentFolderPath"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val normalized = rawValue?.let(ObsidianLinkPolicy::normalizeAttachmentSetting)
+                if (normalized != null) {
+                    normalized
+                } else {
+                    invalid += "attachmentFolderPath"
+                    previous.attachmentFolder
+                }
+            }
             previous.copy(
-                attachmentFolder = text("attachmentFolderPath", "/", previous.attachmentFolder) {
-                    it == "." || it == "/" || ObsidianLinkPolicy.normalize(it.removePrefix("./").trim('/')) != null
-                },
+                attachmentFolder = normalizedAttachment,
                 markdownLinks = markdown,
                 linkPathFormat = text("newLinkFormat", "shortest", previous.linkPathFormat) { it in setOf("shortest", "relative", "absolute") },
             )
@@ -100,14 +110,27 @@ object ObsidianLinkPolicy {
         return parts.joinToString("/")
     }
 
+    fun normalizeAttachmentSetting(raw: String): String? {
+        val clean = raw.trim().replace('\\', '/')
+        if (clean.isEmpty() || clean == "/") return "/"
+        if (clean == "." || clean == "./") return clean
+        if (clean.startsWith("./")) {
+            val sub = normalize(clean.removePrefix("./").trim('/')) ?: return null
+            return if (sub.isEmpty()) "./" else "./$sub"
+        }
+        val normalized = normalize(clean.trim('/')) ?: return null
+        return if (normalized.isEmpty()) "/" else normalized
+    }
+
     fun attachmentDirectory(setting: String, sourceNote: String): String? {
         val note = normalize(sourceNote) ?: return null
         val parent = note.substringBeforeLast('/', "")
+        val clean = setting.trim().replace('\\', '/')
         return when {
-            setting == "/" || setting.isBlank() -> ""
-            setting == "." -> parent
-            setting.startsWith("./") -> normalize(listOf(parent, setting.removePrefix("./")).filter { it.isNotEmpty() }.joinToString("/"))
-            else -> normalize(setting.trim('/'))
+            clean == "/" || clean.isBlank() -> ""
+            clean == "." || clean == "./" -> parent
+            clean.startsWith("./") -> normalize(listOf(parent, clean.removePrefix("./").trim('/')).filter { it.isNotEmpty() }.joinToString("/"))
+            else -> normalize(clean.trim('/'))
         }
     }
 

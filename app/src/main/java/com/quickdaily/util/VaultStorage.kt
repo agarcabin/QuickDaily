@@ -654,9 +654,12 @@ object VaultStorage {
         ).succeeded
     }
 
+    internal fun safDirectChildDocumentId(parentId: String, childName: String): String =
+        if (parentId.endsWith("/") || parentId.endsWith(":")) "$parentId$childName" else "$parentId/$childName"
+
     private fun findChild(context: Context, parent: DocumentFile, name: String): DocumentFile? {
         // DocumentFile.findFile asks every child's name separately (N+1 Binder calls).
-        // Query names in one cursor, then select the matching TreeDocumentFile by its ID.
+        // Query names in one cursor, then wrap the matching document ID directly in O(1).
         val parentId = DocumentsContract.getDocumentId(parent.uri)
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parent.uri, parentId)
         val cursor = context.contentResolver.query(childrenUri, arrayOf(
@@ -670,10 +673,24 @@ object VaultStorage {
                 if (cursor.getString(nameColumn) == name) { found = cursor.getString(idColumn); break }
             }
             found
-        } ?: return null
-        // Keep AndroidX's tree wrapper so createDirectory/listFiles still work for child folders.
-        return parent.listFiles().firstOrNull { DocumentsContract.getDocumentId(it.uri) == id }
-            ?: throw java.io.IOException("saf_document_disappeared_during_lookup")
+        }
+        if (id != null) {
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(parent.uri, id)
+            DocumentFile.fromTreeUri(context, childUri)?.let { return it }
+            return parent.listFiles().firstOrNull { DocumentsContract.getDocumentId(it.uri) == id }
+                ?: throw java.io.IOException("saf_document_disappeared_during_lookup")
+        }
+        // Some OEM SAF providers omit dot-prefixed entries (such as .obsidian) from
+        // directory listings while still permitting direct document-id lookup.
+        if (name.startsWith(".")) {
+            val directId = safDirectChildDocumentId(parentId, name)
+            val directUri = DocumentsContract.buildDocumentUriUsingTree(parent.uri, directId)
+            val direct = DocumentFile.fromTreeUri(context, directUri)
+            if (direct != null && runCatching { direct.exists() }.getOrDefault(false)) {
+                return direct
+            }
+        }
+        return null
     }
 
     private fun resolveDocument(context: Context, root: DocumentFile, relativePath: String): DocumentFile? {
@@ -758,7 +775,7 @@ object VaultStorage {
         val children = directory.listFiles()
             ?: throw VaultStorageException("文件夹不可访问：${directory.path}") // localization-legacy: internal scan diagnostic
         children.forEach { child ->
-            if (child.isHidden) return@forEach
+            if (child.isHidden || child.name.startsWith(".")) return@forEach
             val relative = runCatching { root.toPath().relativize(child.toPath()).toString().replace(File.separatorChar, '/') }
                 .getOrNull() ?: return@forEach
             if (child.isDirectory) {

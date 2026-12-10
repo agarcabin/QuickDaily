@@ -42,7 +42,17 @@ class FloatingNoteSaveUseCase(private val context: Context) {
             return@withContext FloatingNoteSaveResult.Failed(UiText.Resource(R.string.qd_editor_vault_path_required))
         }
 
-        val rules = request?.rules ?: ObsidianConfigSync.rules(context, vaultPath)
+        val baseRules = request?.rules ?: ObsidianConfigSync.rules(context, vaultPath)
+        val rules = if (selectedImages.isNotEmpty() || pendingAttachments.isNotEmpty()) {
+            val fresh = ObsidianConfigSync.freshRules(context, vaultPath)
+            baseRules.copy(
+                attachmentFolder = fresh.attachmentFolder,
+                markdownLinks = fresh.markdownLinks,
+                linkPathFormat = fresh.linkPathFormat,
+            )
+        } else {
+            baseRules
+        }
         val diaryFolder = rules.diaryFolder
         val dateFormat = rules.dateFormat
         val path = request?.path ?: if (targetRelativePath.isNullOrBlank()) {

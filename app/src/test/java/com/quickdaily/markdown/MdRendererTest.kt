@@ -1,13 +1,15 @@
 package com.quickdaily.markdown
 
-import java.util.concurrent.Callable
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import com.quickdaily.ObsidianFileIndex
+import com.quickdaily.ObsidianLinkPolicy
+import com.quickdaily.TaskActionRef
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import com.quickdaily.TaskActionRef
 
 class MdRendererTest {
     @Test
@@ -77,27 +79,47 @@ class MdRendererTest {
     }
 
     @Test
-    fun previewImageReaderHandlesSixConcurrentRequestsWithoutRejection() {
-        val pool = Executors.newFixedThreadPool(6)
-        val started = CountDownLatch(2)
-        val release = CountDownLatch(1)
-        try {
-            val futures = (1..6).map { index ->
-                pool.submit(Callable {
-                    previewImageReader.load("test-preview-image-$index", index) {
-                        started.countDown()
-                        release.await(1, TimeUnit.SECONDS)
-                        "decoded-$index"
-                    }
-                })
+    fun decodePreviewImageBoundedHandlesTwelveSlowPhotosWithoutQueueTimeout() = runBlocking {
+        // 12 tasks x 80ms at parallelism 3 takes ~320ms total wall time (> 200ms per-task timeout).
+        // Because timeout starts only after acquiring a decode slot, all 12 must succeed.
+        val results = (1..12).map { index ->
+            async {
+                decodePreviewImageBounded(timeoutMs = 200L) {
+                    Thread.sleep(80L)
+                    "decoded-$index"
+                }
             }
-            assertTrue(started.await(2, TimeUnit.SECONDS))
-            release.countDown()
-            val results = futures.map { it.get(5, TimeUnit.SECONDS) }
-            assertEquals((1..6).map { "decoded-$it" }, results)
+        }.awaitAll()
+
+        assertEquals((1..12).map { "decoded-$it" }, results)
+    }
+
+    @Test
+    fun addedCameraPhotosAreImmediatelyLookupableBeforeFullIndexCompletes() {
+        ObsidianFileIndex.clearForTest()
+        val vault = "/test-vault-camera"
+        try {
+            val photos = (1..8).map { i -> "Daily/附件/2026-11-19_085154_qd_camera_$i.jpg" }
+            photos.forEach { ObsidianFileIndex.added(vault, it) }
+
+            // Uniqueness index must stay null until a full scan completes.
+            assertNull(ObsidianFileIndex.paths(vault))
+            // Preview lookup paths must immediately contain every newly captured photo.
+            val lookup = ObsidianFileIndex.lookupPaths(vault)
+            assertEquals(photos, lookup)
+            photos.forEach { rel ->
+                val name = rel.substringAfterLast('/')
+                val candidates = ObsidianLinkPolicy.candidates(
+                    path = name,
+                    sourceNote = "Daily/2026-11-19.md",
+                    wiki = true,
+                    knownPaths = lookup,
+                    attachmentFolder = "/",
+                )
+                assertTrue("Expected $rel in candidates=$candidates", candidates.contains(rel))
+            }
         } finally {
-            release.countDown()
-            pool.shutdownNow()
+            ObsidianFileIndex.clearForTest()
         }
     }
 }

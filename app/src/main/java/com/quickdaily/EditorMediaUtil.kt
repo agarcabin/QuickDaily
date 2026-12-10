@@ -12,12 +12,12 @@ object EditorMediaUtil {
     fun imageLink(context: Context, uri: Uri, targetPath: String? = null): String? {
         val prefs = context.getSharedPreferences("QuickDaily", Context.MODE_PRIVATE)
         val vault = VaultStoragePrefs.current(context).rootPath
-        val rules = ObsidianConfigSync.rules(context, vault)
+        val rules = ObsidianConfigSync.freshRules(context, vault)
         return ImageUtil.processImages(
             context = context,
             uris = listOf(uri),
-            vaultPath = VaultStoragePrefs.current(context).rootPath,
-            storagePath = prefs.getString("image_storage_path", "").orEmpty(),
+            vaultPath = vault,
+            storagePath = rules.attachmentFolder,
             namingFormat = prefs.getString("image_naming_format", "timestamp_original").orEmpty(),
             linkFormat = prefs.getString("image_link_format", "described").orEmpty(),
             customNamingFormat = prefs.getString("image_custom_naming_format", "").orEmpty(),
@@ -29,11 +29,11 @@ object EditorMediaUtil {
     fun audioLink(context: Context, file: File, targetPath: String? = null): String? {
         val prefs = context.getSharedPreferences("QuickDaily", Context.MODE_PRIVATE)
         val vault = VaultStoragePrefs.current(context).rootPath
-        val rules = ObsidianConfigSync.rules(context, vault)
+        val rules = ObsidianConfigSync.freshRules(context, vault)
         val source = ObsidianConfigSync.sourceNote(context, vault, targetPath, rules)
         val relativePath = ImageUtil.copyLocalFileToVault(
             sourceFile = file,
-            vaultPath = VaultStoragePrefs.current(context).rootPath,
+            vaultPath = vault,
             storagePath = rules.attachmentFolder,
             namingFormat = prefs.getString("image_naming_format", "timestamp_original").orEmpty(),
             customNamingFormat = prefs.getString("image_custom_naming_format", "").orEmpty(),

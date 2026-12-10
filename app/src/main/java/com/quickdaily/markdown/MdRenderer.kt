@@ -44,7 +44,9 @@ import com.quickdaily.ObsidianLinkPolicy
 import com.quickdaily.BoundedLoader
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 // ── Renderer ────────────────────────────────────────────
 
@@ -63,7 +65,7 @@ fun MdRenderer(
     }
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
-    val indexedPaths by ObsidianFileIndex.entries.collectAsStateWithLifecycle()
+    val indexedPaths by ObsidianFileIndex.lookupEntries.collectAsStateWithLifecycle()
     LaunchedEffect(vaultBasePath) { vaultBasePath?.let { ObsidianFileIndex.request(context, it) } }
     Column(modifier = modifier.fillMaxWidth()) {
         lines.forEach { prepared ->
@@ -166,14 +168,9 @@ fun MdRenderer(
                     }
                     LaunchedEffect(line, vaultBasePath, sourceNotePath, imageStoragePath, known) {
                         if (bitmap != null) return@LaunchedEffect
-                        val decoded = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val input = listOf(line, vaultBasePath, sourceNotePath, imageStoragePath, known)
-                                imageReader.load("image:${vaultBasePath}:${sourceNotePath}:${line.wiki}:${line.path}", input) {
-                                    val paths = resolveImagePaths(context, line, vaultBasePath, sourceNotePath, imageStoragePath, known.orEmpty())
-                                    ImageRead(paths.firstNotNullOfOrNull { decodeImageBitmap(context, it) })
-                                }.bitmap
-                            }.getOrNull()
+                        val decoded = decodePreviewImageBounded {
+                            val paths = resolveImagePaths(context, line, vaultBasePath, sourceNotePath, imageStoragePath, known.orEmpty())
+                            paths.firstNotNullOfOrNull { decodeImageBitmap(context, it) }
                         }
                         if (decoded != null) {
                             bitmap = decoded
@@ -420,9 +417,19 @@ internal fun calculateInSampleSize(
     return sampleSize
 }
 
-internal val previewImageReader = BoundedLoader(timeoutMs = 5_000, capacity = 2, queueCapacity = 32)
-private val imageReader = previewImageReader
-private data class ImageRead(val bitmap: android.graphics.Bitmap?)
+@OptIn(ExperimentalCoroutinesApi::class)
+internal val previewImageDispatcher = Dispatchers.IO.limitedParallelism(3)
+
+internal suspend fun <T> decodePreviewImageBounded(
+    timeoutMs: Long = 15_000L,
+    block: () -> T,
+): T? = withContext(previewImageDispatcher) {
+    // Start the timeout only after acquiring a decode slot so queued images
+    // in long notes never expire while waiting behind earlier photos.
+    withTimeoutOrNull(timeoutMs) {
+        runCatching(block).getOrNull()
+    }
+}
 
 private fun resolveImagePaths(context: android.content.Context, image: MdLine.Image, vault: String?,
     source: String?, attachmentFolder: String?, known: List<String>): List<String> {
@@ -433,8 +440,10 @@ private fun resolveImagePaths(context: android.content.Context, image: MdLine.Im
     if (local.startsWith('/') || Regex("^[A-Za-z]:").containsMatchIn(local)) {
         return if (VaultPathUtil.relativePath(vault, local) != null) listOf(local) else emptyList()
     }
-    val note = ObsidianConfigSync.sourceNote(context, vault, source)
-    return ObsidianLinkPolicy.candidates(path, note, image.wiki, known, attachmentFolder.orEmpty())
+    val rules = ObsidianConfigSync.rules(context, vault)
+    val effectiveAttachmentFolder = attachmentFolder?.takeIf { it.isNotBlank() } ?: rules.attachmentFolder
+    val note = ObsidianConfigSync.sourceNote(context, vault, source, rules)
+    return ObsidianLinkPolicy.candidates(path, note, image.wiki, known, effectiveAttachmentFolder)
         .mapNotNull { VaultPathUtil.resolve(vault, it) }
 }
 
