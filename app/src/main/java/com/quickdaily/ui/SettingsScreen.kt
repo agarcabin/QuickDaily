@@ -198,7 +198,9 @@ private const val CHANGELOG_2_0_3 = """2.0.3:
 • 修复 SAF 兼容模式目录进入设置页直接返回后被覆盖为本地路径的问题
 • 修复 SAF 授权失效或存储异常时的闪退，并将分享与冲突副本保存移至后台线程
 • 修复 批量选图/分享同秒重名失败、含 #|[]^ 文件名双链报错及悬浮窗自定义页面插图路径异常
-• 修复 应用内预览有序列表显示为圆点、多图并发加载失败及大图解码内存占用过高的问题
+• 修复 应用内预览有序列表显示为圆点、连续多图并发加载超时丢图及大图解码内存占用过高的问题
+• 修复 隐藏目录（"." 开头）仓库双链/标签索引失效及 SAF 读取配置目录受阻的问题
+• 修复 Obsidian 附件目录（含 "./附件" 等子目录）同步滞后、BOM 解析失败及设置展示异常
 • 修复 全屏速录标题显示异常、双链索引取消误报以及桌面小部件空态点击刷新与配置一致性问题"""
 
 private const val CHANGELOG_2_0_2 = """2.0.2:
@@ -887,7 +889,8 @@ fun SettingsScreen(
             dateFormat = effective.dateFormat
             templatePath = effective.templatePath
             imageStoragePath = effective.imageStoragePath
-            obsidianDetected = result.dailyStatus == "ok" || result.appStatus == "ok"
+            obsidianDetected = result.dailyStatus == "ok" || result.appStatus == "ok" ||
+                result.dailyStatus == "invalid_fields" || result.appStatus == "invalid_fields"
             obsidianMsg = context.getString(if (obsidianDetected) R.string.qd_ob_sync_done else R.string.qd_ob_sync_retained)
         }
     }
@@ -1789,8 +1792,8 @@ private fun DiaryStorageTab(
                     }))
                     ObsidianConfigValue(stringResource(R.string.qd_settings_attachment_folder), when {
                         config.imageStoragePath.isEmpty() -> stringResource(R.string.qd_ob_root)
-                        config.imageStoragePath == "." -> stringResource(R.string.qd_ob_same_folder)
-                        config.imageStoragePath.startsWith("./") -> stringResource(R.string.qd_ob_subfolder, config.imageStoragePath.removePrefix("./"))
+                        config.imageStoragePath == "." || config.imageStoragePath == "./" -> stringResource(R.string.qd_ob_same_folder)
+                        config.imageStoragePath.startsWith("./") -> stringResource(R.string.qd_ob_subfolder, config.imageStoragePath.removePrefix("./").trimEnd('/'))
                         else -> config.imageStoragePath
                     })
                 } else {
@@ -1822,9 +1825,18 @@ private fun DiaryStorageTab(
                     "custom" -> { val f = config.imageCustomNamingFormat.ifEmpty { "image.jpg" }; f.replace("{filename}", "image").replace("{ext}", ".jpg") }
                     else -> "image.jpg"
                 }
+                val exampleDir = when {
+                    imageStoragePath.isBlank() || imageStoragePath == "/" -> ""
+                    imageStoragePath == "." || imageStoragePath == "./" -> diaryFolder.trim('/')
+                    imageStoragePath.startsWith("./") -> listOf(
+                        diaryFolder.trim('/'),
+                        imageStoragePath.removePrefix("./").trim('/'),
+                    ).filter(String::isNotBlank).joinToString("/")
+                    else -> imageStoragePath.trim('/')
+                }
                 SettingsDivider()
                 Text(
-                    text = stringResource(R.string.qd_settings_attachment_example, vaultDisplayPath, imageStoragePath, exampleName),
+                    text = stringResource(R.string.qd_settings_attachment_example, vaultDisplayPath, exampleDir, exampleName),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                     modifier = Modifier.padding(horizontal = SettingsContentInset),
