@@ -9,10 +9,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
+internal object WidgetRefreshDelayPolicy {
+    const val DEBOUNCE_MS = 400L
+    const val MIN_INTERVAL_MS = 2_000L
+
+    fun computeDelayMs(
+        nowMs: Long,
+        lastRunMs: Long?,
+        immediate: Boolean,
+    ): Long {
+        val elapsed = lastRunMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: MIN_INTERVAL_MS
+        return if (immediate && elapsed >= MIN_INTERVAL_MS) {
+            0L
+        } else {
+            maxOf(if (immediate) 0L else DEBOUNCE_MS, (MIN_INTERVAL_MS - elapsed).coerceAtLeast(0L))
+        }
+    }
+}
+
 /** Coalesces noisy lifecycle/save refreshes before they reach launcher RemoteViews services. */
 object WidgetRefreshCoordinator {
-    private const val DEBOUNCE_MS = 400L
-    private const val MIN_INTERVAL_MS = 2_000L
+    private const val DEBOUNCE_MS = WidgetRefreshDelayPolicy.DEBOUNCE_MS
+    private const val MIN_INTERVAL_MS = WidgetRefreshDelayPolicy.MIN_INTERVAL_MS
     private val handler = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val lastRun = mutableMapOf<String, Long>()
@@ -61,12 +79,11 @@ object WidgetRefreshCoordinator {
             }
             val replacedPending = pending.remove(key)?.also(handler::removeCallbacks) != null
             val now = SystemClock.elapsedRealtime()
-            val elapsed = now - (lastRun[key] ?: 0L)
+            val elapsed = lastRun[key]?.let { (now - it).coerceAtLeast(0L) } ?: MIN_INTERVAL_MS
             // "Immediate" means do not add the normal debounce, not that the per-type
             // two-second safety window may be bypassed. This protects launchers that
             // enqueue every RemoteViews update (notably Samsung/Xiaomi launchers).
-            val delay = if (immediate && elapsed >= MIN_INTERVAL_MS) 0L
-                else maxOf(if (immediate) 0L else DEBOUNCE_MS, MIN_INTERVAL_MS - elapsed)
+            val delay = WidgetRefreshDelayPolicy.computeDelayMs(nowMs = now, lastRunMs = lastRun[key], immediate = immediate)
             BetaLogger.log("WidgetRefresh", "request type=$key immediate=$immediate replacedPending=$replacedPending elapsedSinceRunMs=$elapsed scheduledDelayMs=$delay")
             val runnable = Runnable {
                 val startedAt = SystemClock.elapsedRealtime()

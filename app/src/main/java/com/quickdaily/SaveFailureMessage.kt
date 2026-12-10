@@ -14,3 +14,8 @@ internal fun FileSaveResult.failureMessage(): UiText = UiText.Resource(when {
     diagnostic == "saf_create_failed" -> R.string.qd_save_create_failed
     else -> R.string.qd_editor_save_failed_generic
 })
+
+internal fun Throwable.saveFailureMessage(): UiText = UiText.Resource(
+    if (this is SecurityException) R.string.qd_editor_save_failed_permission
+    else R.string.qd_editor_save_failed_generic,
+)

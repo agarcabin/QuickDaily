@@ -49,6 +49,8 @@ object WidgetContentLoader {
     /** Extra left padding per nested task level in both widget renderers. */
     const val SUBTASK_INDENT_DP = 20
 
+    internal const val DEFAULT_FILTER_FRONTMATTER = true
+
     private val ORDERED_LIST_RE = Regex("^\\d+\\.[ \\t]+")
 
     fun loadRead(context: Context): WidgetLoadResult<List<ReadWidgetItem>> =
@@ -92,7 +94,7 @@ object WidgetContentLoader {
 
             val sourceDocument = SourceDocument.from(content)
             val bodyContent = sourceDocument.bodyTextPreservingSeparators()
-            val filterFrontmatter = prefs.getBoolean("filter_frontmatter", false)
+            val filterFrontmatter = prefs.getBoolean("filter_frontmatter", DEFAULT_FILTER_FRONTMATTER)
             val displayContent = if (filterFrontmatter && sourceDocument.hasFrontmatter) {
                 bodyContent
             } else {
@@ -205,8 +207,9 @@ object WidgetContentLoader {
                 return WidgetLoadResult.Empty(UiText.Resource(R.string.qd_widget_vault_required))
             }
 
-            val diaryFolder = prefs.getString("diary_folder", "Daily") ?: "Daily"
-            val dateFormat = prefs.getString("date_format", "YYYY-MM-DD") ?: "YYYY-MM-DD"
+            val rules = ObsidianConfigSync.rules(context, vaultPath)
+            val diaryFolder = rules.diaryFolder
+            val dateFormat = rules.dateFormat.ifBlank { "YYYY-MM-DD" }
             val showCompleted = prefs.getBoolean(
                 TaskWidgetDisplayPolicy.SHOW_COMPLETED_PREF_KEY,
                 TaskWidgetDisplayPolicy.DEFAULT_SHOW_COMPLETED,

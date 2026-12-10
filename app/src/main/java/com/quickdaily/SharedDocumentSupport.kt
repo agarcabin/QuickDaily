@@ -89,7 +89,7 @@ internal object SharedDocumentClassifier {
         val leaf = fileName.orEmpty()
             .substringAfterLast('/')
             .substringAfterLast('\\')
-            .replace(Regex("[\\u0000-\\u001f<>:\"/\\\\|?*]"), "_")
+            .replace(Regex("[\\u0000-\\u001f<>:\"/\\\\|?*#\\[\\]^]"), "_")
             .trim()
             .trim('.')
         val candidate = leaf.ifBlank { "attachment.$fallbackExtension" }
@@ -181,7 +181,7 @@ internal object SharedDocumentImporter {
             }
             val relativePath = destination.relativeTo(root).path.replace('\\', '/')
             ObsidianFileIndex.added(vaultPath, relativePath)
-            links += ObsidianLinkPolicy.link(sourceNote, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
+            links += ObsidianLinkPolicy.safeLink(sourceNote, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
         }
         return DocumentImportResult(uris.size, links, failed)
     }
@@ -198,31 +198,38 @@ internal object SharedDocumentImporter {
         val links = mutableListOf<String>()
         var failed = 0
         uris.forEach { uri ->
-            val mimeType = context.contentResolver.getType(uri)
-            val displayName = displayName(context, uri)
-            if (!SharedDocumentClassifier.isSupported(mimeType, displayName)) {
+            val importedLink = runCatching {
+                val mimeType = context.contentResolver.getType(uri)
+                val displayName = displayName(context, uri)
+                if (!SharedDocumentClassifier.isSupported(mimeType, displayName)) {
+                    return@runCatching null
+                }
+                val safeName = SharedDocumentClassifier.sanitizeFileName(displayName, mimeType)
+                var index = 0
+                var relativePath: String
+                var destination: String
+                do {
+                    val suffix = if (index == 0) "" else " ($index)"
+                    val candidateName = safeName.substringBeforeLast('.', safeName) + suffix +
+                        safeName.substringAfterLast('.', "").let { extension -> if (extension.isBlank()) "" else ".$extension" }
+                    relativePath = listOf(cleanDirectory, candidateName).filter(String::isNotBlank).joinToString("/")
+                    destination = VaultPathUtil.resolve(vaultPath, relativePath) ?: ""
+                    index++
+                } while (destination.isNotBlank() && FileUtil.exists(destination) && index < 1000)
+                if (destination.isBlank() || FileUtil.exists(destination) || !VaultStorage.copyUriToPath(context, uri, destination)) {
+                    BetaLogger.log("SharedDocument", "saf_copy_failed uri=$uri destination=$destination")
+                    return@runCatching null
+                }
+                ObsidianFileIndex.added(vaultPath, relativePath)
+                ObsidianLinkPolicy.safeLink(sourceNote, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
+            }.onFailure { error ->
+                BetaLogger.logException("SharedDocument", "saf_import_failed uri=$uri", error)
+            }.getOrNull()
+            if (importedLink == null) {
                 failed++
-                return@forEach
+            } else {
+                links += importedLink
             }
-            val safeName = SharedDocumentClassifier.sanitizeFileName(displayName, mimeType)
-            var index = 0
-            var relativePath: String
-            var destination: String
-            do {
-                val suffix = if (index == 0) "" else " ($index)"
-                val candidateName = safeName.substringBeforeLast('.', safeName) + suffix +
-                    safeName.substringAfterLast('.', "").let { extension -> if (extension.isBlank()) "" else ".$extension" }
-                relativePath = listOf(cleanDirectory, candidateName).filter(String::isNotBlank).joinToString("/")
-                destination = VaultPathUtil.resolve(vaultPath, relativePath) ?: ""
-                index++
-            } while (destination.isNotBlank() && FileUtil.exists(destination) && index < 1000)
-            if (destination.isBlank() || FileUtil.exists(destination) || !VaultStorage.copyUriToPath(context, uri, destination)) {
-                failed++
-                BetaLogger.log("SharedDocument", "saf_copy_failed uri=$uri destination=$destination")
-                return@forEach
-            }
-            ObsidianFileIndex.added(vaultPath, relativePath)
-            links += ObsidianLinkPolicy.link(sourceNote, relativePath, rules, knownPaths = ObsidianFileIndex.paths(vaultPath))
         }
         return DocumentImportResult(uris.size, links, failed)
     }

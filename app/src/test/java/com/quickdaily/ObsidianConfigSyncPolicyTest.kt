@@ -62,4 +62,34 @@ class ObsidianConfigSyncPolicyTest {
         assertEquals("New", refreshed.rules.diaryFolder)
         assertEquals("relative", refreshed.rules.linkPathFormat)
     }
+
+    @Test fun bareImageLinkFormatIsPreservedWhenAppJsonIsNotLoaded() {
+        assertEquals(
+            "bare",
+            ObsidianConfigSync.resolvedImageLinkFormat(
+                appLoaded = false,
+                sameOwner = true,
+                markdownLinks = true,
+                existingFormat = "bare",
+            ),
+        )
+        assertEquals(
+            "described",
+            ObsidianConfigSync.resolvedImageLinkFormat(
+                appLoaded = true,
+                sameOwner = true,
+                markdownLinks = true,
+                existingFormat = "bare",
+            ),
+        )
+        assertEquals(
+            "obsidian_wikilink",
+            ObsidianConfigSync.resolvedImageLinkFormat(
+                appLoaded = true,
+                sameOwner = true,
+                markdownLinks = false,
+                existingFormat = "bare",
+            ),
+        )
+    }
 }

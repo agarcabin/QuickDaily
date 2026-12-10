@@ -46,7 +46,11 @@ class QuickDailyReadWidget : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE ||
-            intent.action == AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED || intent.action == ACTION_REFRESH) {
+            intent.action == AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED ||
+            intent.action == ACTION_REFRESH ||
+            intent.action == ACTION_MIDNIGHT_REFRESH ||
+            intent.action == ACTION_TOGGLE_MARKDOWN
+        ) {
             val result = goAsync()
             WidgetRefreshCoordinator.holdReceiver("read") { result.finish() }
         }

@@ -193,9 +193,23 @@ internal enum class SettingsTab(@androidx.annotation.StringRes val titleRes: Int
 }
 
 // localization-legacy-begin: version logs are deferred from phase one.
+private const val CHANGELOG_2_0_3 = """2.0.3:
+• 修复 主编辑器撤销或重做后未标记修改导致改动丢失的问题
+• 修复 SAF 兼容模式目录进入设置页直接返回后被覆盖为本地路径的问题
+• 修复 SAF 授权失效或存储异常时的闪退，并将分享与冲突副本保存移至后台线程
+• 修复 批量选图/分享同秒重名失败、含 #|[]^ 文件名双链报错及悬浮窗自定义页面插图路径异常
+• 修复 应用内预览有序列表显示为圆点、连续多图并发加载超时丢图及大图解码内存占用过高的问题
+• 修复 隐藏目录（"." 开头）仓库双链/标签索引失效及 SAF 读取配置目录受阻的问题
+• 修复 Obsidian 附件目录（含 "./附件" 等子目录）同步滞后、BOM 解析失败及设置展示异常
+• 修复 全屏速录标题显示异常、双链索引取消误报以及桌面小部件空态点击刷新与配置一致性问题"""
+
+private const val CHANGELOG_2_0_2 = """2.0.2:
+• 调整 附件链接格式 跟随 obsidian 设置
+• 修复 桌面小部件中有序列表被渲染成无序列表的 bug"""
+
 private const val CHANGELOG_2_0_1 = """2.0.1:
-1. 调整 SAF储存方式改为备选
-2. 修复 储存路径异常导致日记文件多次生成"""
+• 调整 SAF储存方式改为备选
+• 修复 储存路径异常导致日记文件多次生成"""
 
 private const val CHANGELOG_2_0 = """2.0:
 • 新增 多语言支持
@@ -309,11 +323,59 @@ internal object SettingsConfigReadPolicy {
             request.useCustomConfig == currentUseCustomConfig
 }
 
+internal data class SettingsVaultPathDraft(
+    val persistedVaultPath: String,
+    val displayVaultPath: String,
+    val manuallyEdited: Boolean = false,
+) {
+    val effectiveVaultPath: String
+        get() = if (manuallyEdited) displayVaultPath.trim() else persistedVaultPath.trim()
+}
+
+internal object SettingsVaultPathPolicy {
+    fun initial(persistedVaultPath: String, visiblePath: String): SettingsVaultPathDraft =
+        SettingsVaultPathDraft(
+            persistedVaultPath = persistedVaultPath.trim(),
+            displayVaultPath = visiblePath.ifBlank { persistedVaultPath }.trim(),
+            manuallyEdited = false,
+        )
+
+    fun onManualInput(current: SettingsVaultPathDraft, input: String): SettingsVaultPathDraft {
+        val trimmed = input.trim()
+        if (!current.manuallyEdited && trimmed == current.displayVaultPath.trim()) {
+            return current.copy(displayVaultPath = input)
+        }
+        return current.copy(
+            persistedVaultPath = trimmed,
+            displayVaultPath = input,
+            manuallyEdited = true,
+        )
+    }
+
+    fun onPickedVault(pickedVaultPath: String, visiblePath: String): SettingsVaultPathDraft =
+        SettingsVaultPathDraft(
+            persistedVaultPath = pickedVaultPath.trim(),
+            displayVaultPath = visiblePath.ifBlank { pickedVaultPath }.trim(),
+            manuallyEdited = false,
+        )
+
+    fun resolveForSave(draft: SettingsVaultPathDraft, currentConfigVaultPath: String): String =
+        if (draft.manuallyEdited) {
+            draft.displayVaultPath.trim()
+        } else {
+            draft.persistedVaultPath.trim().ifBlank { currentConfigVaultPath.trim() }
+        }
+
+    fun showSafControls(fasCompatibilityMode: Boolean, vaultPath: String): Boolean =
+        fasCompatibilityMode || SafVirtualPath.isSafPath(vaultPath)
+}
+
 private data class TimestampOption(val key: String, @androidx.annotation.StringRes val labelRes: Int)
 
 private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
 
 private fun vaultInitialDocumentUri(vaultPath: String): Uri? {
+    SafVirtualPath.parse(vaultPath)?.rootUri?.let { return it }
     val normalized = vaultPath.replace('\\', '/').trimEnd('/')
     val externalRoot = "/storage/emulated/0/"
     if (!normalized.startsWith(externalRoot, ignoreCase = true)) return null
@@ -739,7 +801,16 @@ fun SettingsScreen(
     val initialConfig = remember { appState.config.value }
 
     // ── Local edit state ──
-    var vaultPath by remember { mutableStateOf(VaultStoragePrefs.visibleLocalPath(initialConfig.vaultPath).ifBlank { initialConfig.vaultPath }) }
+    var vaultPathDraft by remember {
+        mutableStateOf(
+            SettingsVaultPathPolicy.initial(
+                persistedVaultPath = initialConfig.vaultPath,
+                visiblePath = VaultStoragePrefs.visibleLocalPath(initialConfig.vaultPath),
+            ),
+        )
+    }
+    val vaultPath = vaultPathDraft.effectiveVaultPath
+    val vaultDisplayPath = vaultPathDraft.displayVaultPath
     var useSafVaultPicker by remember { mutableStateOf(false) }
     var obsidianVaultId by remember {
         mutableStateOf(
@@ -750,18 +821,26 @@ fun SettingsScreen(
     }
     var obsidianConfigUri by remember { mutableStateOf(initialConfig.obsidianConfigUri) }
     var useCustomObsidianConfigPath by remember { mutableStateOf(initialConfig.useCustomObsidianConfigPath) }
+    var obsidianConfigFolder by remember { mutableStateOf(initialConfig.obsidianConfigFolder) }
     var diaryFolder by remember { mutableStateOf(initialConfig.diaryFolder) }
     var dateFormat by remember { mutableStateOf(initialConfig.dateFormat) }
     var templatePath by remember { mutableStateOf(initialConfig.templatePath) }
     var anchorText by remember { mutableStateOf(initialConfig.anchorText) }
     var imageStoragePath by remember { mutableStateOf(initialConfig.imageStoragePath) }
 
-    LaunchedEffect(configState.value.diaryFolder, configState.value.dateFormat, configState.value.templatePath, configState.value.imageStoragePath) {
-        if (vaultPath.trim() == configState.value.vaultPath) {
+    LaunchedEffect(
+        configState.value.diaryFolder,
+        configState.value.dateFormat,
+        configState.value.templatePath,
+        configState.value.imageStoragePath,
+        configState.value.obsidianConfigFolder,
+    ) {
+        if (vaultPath == configState.value.vaultPath) {
             diaryFolder = configState.value.diaryFolder
             dateFormat = configState.value.dateFormat
             templatePath = configState.value.templatePath
             imageStoragePath = configState.value.imageStoragePath
+            obsidianConfigFolder = configState.value.obsidianConfigFolder
         }
     }
 
@@ -786,6 +865,7 @@ fun SettingsScreen(
         requestedVaultPath: String = vaultPath,
         requestedCustomUri: String = obsidianConfigUri,
         requestedUseCustomConfig: Boolean = useCustomObsidianConfigPath,
+        requestedConfigFolder: String = obsidianConfigFolder,
     ) {
         val request = SettingsConfigReadRequest(
             generation = configReadGeneration + 1L,
@@ -799,6 +879,8 @@ fun SettingsScreen(
             appState.updateConfig { current -> current.copy(
                 vaultPath = request.vaultPath, obsidianConfigUri = request.customUri,
                 useCustomObsidianConfigPath = request.useCustomConfig,
+                obsidianConfigFolder = requestedConfigFolder.trim(),
+                fasCompatibilityMode = if (SafVirtualPath.isSafPath(request.vaultPath)) true else current.fasCompatibilityMode,
             ) }
             val result = appState.syncObsidianConfig()
             if (!isCurrentConfigRead(request)) return@launch
@@ -807,7 +889,8 @@ fun SettingsScreen(
             dateFormat = effective.dateFormat
             templatePath = effective.templatePath
             imageStoragePath = effective.imageStoragePath
-            obsidianDetected = result.dailyStatus == "ok" || result.appStatus == "ok"
+            obsidianDetected = result.dailyStatus == "ok" || result.appStatus == "ok" ||
+                result.dailyStatus == "invalid_fields" || result.appStatus == "invalid_fields"
             obsidianMsg = context.getString(if (obsidianDetected) R.string.qd_ob_sync_done else R.string.qd_ob_sync_retained)
         }
     }
@@ -858,7 +941,10 @@ fun SettingsScreen(
             scope.launch {
             val path = withContext(Dispatchers.IO) { VaultStoragePrefs.selectVault(context, it, useSafVaultPicker) }
             if (path != null) {
-                vaultPath = path
+                vaultPathDraft = SettingsVaultPathPolicy.onPickedVault(
+                    pickedVaultPath = path,
+                    visiblePath = VaultStoragePrefs.visibleLocalPath(path),
+                )
                 obsidianConfigUri = ""
                 useCustomObsidianConfigPath = false
                 launchObsidianConfigRead(
@@ -974,9 +1060,15 @@ fun SettingsScreen(
                 return@launch
             }
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            obsidianConfigFolder = selectedFolder
+            useCustomObsidianConfigPath = true
             appState.updateConfig { current -> current.copy(vaultPath = requestedVault, obsidianConfigFolder = selectedFolder,
                 useCustomObsidianConfigPath = true) }
-            launchObsidianConfigRead(requestedVaultPath = requestedVault)
+            launchObsidianConfigRead(
+                requestedVaultPath = requestedVault,
+                requestedUseCustomConfig = true,
+                requestedConfigFolder = selectedFolder,
+            )
         }
     }
 
@@ -1088,9 +1180,10 @@ fun SettingsScreen(
    }
    
     fun buildConfig(currentConfig: DiaryConfig): DiaryConfig = currentConfig.copy(
-        vaultPath = vaultPath.trim(),
+        vaultPath = SettingsVaultPathPolicy.resolveForSave(vaultPathDraft, currentConfig.vaultPath),
         obsidianConfigUri = obsidianConfigUri.trim(),
         useCustomObsidianConfigPath = useCustomObsidianConfigPath,
+        obsidianConfigFolder = obsidianConfigFolder.trim(),
         diaryFolder = diaryFolder.trim(),
         dateFormat = dateFormat.trim().ifBlank { "YYYY-MM-DD" },
         templatePath = templatePath.trim(),
@@ -1234,9 +1327,11 @@ fun SettingsScreen(
                     SettingsTab.OTHER -> OtherTab(
                         syncState = obsidianSyncState,
                         vaultPath = vaultPath,
+                        vaultDisplayPath = vaultDisplayPath,
                         obsidianVaultId = obsidianVaultId,
                         obsidianConfigUri = obsidianConfigUri,
                         useCustomObsidianConfigPath = useCustomObsidianConfigPath,
+                        obsidianConfigFolder = obsidianConfigFolder,
                         diaryFolder = diaryFolder,
                         dateFormat = dateFormat,
                         templatePath = templatePath,
@@ -1244,7 +1339,8 @@ fun SettingsScreen(
                         todayPathState = todayPathState,
                         obsidianDetected = obsidianDetected,
                         obsidianMsg = obsidianMsg,
-                        onVaultPathChange = { vaultPath = it },
+                        onVaultPathChange = { vaultPathDraft = SettingsVaultPathPolicy.onManualInput(vaultPathDraft, it) },
+                        onObsidianConfigFolderChange = { obsidianConfigFolder = it },
                         onObsidianVaultIdChange = {
                             obsidianVaultId = it
                             context.getSharedPreferences("QuickDaily", android.content.Context.MODE_PRIVATE)
@@ -1266,7 +1362,7 @@ fun SettingsScreen(
                             configFolderPickerVault = vaultPath.trim()
                             onExternalLaunch()
                             val initial = SafVirtualPath.parse(configFolderPickerVault)?.rootUri
-                                ?: vaultInitialDocumentUri("${configFolderPickerVault.trimEnd('/')}/${appState.config.value.obsidianConfigFolder}")
+                                ?: vaultInitialDocumentUri("${configFolderPickerVault.trimEnd('/')}/${obsidianConfigFolder.ifBlank { appState.config.value.obsidianConfigFolder }}")
                             obsidianFolderPicker.launch(initial)
                         },
                         onPickObsidianConfig = {
@@ -1346,10 +1442,12 @@ fun SettingsScreen(
 @Composable
 private fun DiaryStorageTab(
     vaultPath: String,
+    vaultDisplayPath: String,
     syncState: State<com.quickdaily.ObsidianSyncState>,
     obsidianVaultId: String,
     obsidianConfigUri: String,
     useCustomObsidianConfigPath: Boolean,
+    obsidianConfigFolder: String,
     diaryFolder: String,
     dateFormat: String,
     templatePath: String,
@@ -1358,6 +1456,7 @@ private fun DiaryStorageTab(
     obsidianDetected: Boolean,
     obsidianMsg: String,
     onVaultPathChange: (String) -> Unit,
+    onObsidianConfigFolderChange: (String) -> Unit,
     onObsidianVaultIdChange: (String) -> Unit,
     onDiaryFolderChange: (String) -> Unit,
     onDateFormatChange: (String) -> Unit,
@@ -1387,7 +1486,6 @@ private fun DiaryStorageTab(
     val sameVault = vaultPath.trim() == config.vaultPath
     val dailySynced = sameVault && sync.dailyLoaded
     val appSynced = sameVault && sync.appLoaded
-    var folderDraft by rememberSaveable(config.obsidianConfigFolder) { mutableStateOf(config.obsidianConfigFolder) }
     Column(
         modifier = (if (embedded) Modifier.fillMaxWidth() else Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
             .padding(if (embedded) 0.dp else 16.dp),
@@ -1402,7 +1500,7 @@ private fun DiaryStorageTab(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.qd_settings_vault_config), style = MaterialTheme.typography.titleSmall)
                 OutlinedTextField(
-                    value = vaultPath,
+                    value = vaultDisplayPath,
                     onValueChange = onVaultPathChange,
                     label = { Text(stringResource(R.string.qd_settings_vault_path)) },
                     placeholder = { Text("/storage/emulated/0/Documents/Vault") },
@@ -1428,9 +1526,13 @@ private fun DiaryStorageTab(
                     },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 )
+                AnimatedSettingsVisibility(
+                    visible = SettingsVaultPathPolicy.showSafControls(
+                        fasCompatibilityMode = config.fasCompatibilityMode,
+                        vaultPath = vaultPath.ifBlank { config.vaultPath },
+                    ),
+                ) {
                 TextButton(onClick = onPickSafVault) { Text(stringResource(R.string.qd_vault_saf_mode)) }
-
-                AnimatedSettingsVisibility(visible = config.fasCompatibilityMode) {
                 OutlinedTextField(
                     value = obsidianVaultId,
                     onValueChange = onObsidianVaultIdChange,
@@ -1447,14 +1549,6 @@ private fun DiaryStorageTab(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
-                }
-
-                SettingsDivider()
-
-                Button(onClick = { onConfigChange { copy(obsidianConfigFolder = folderDraft) }; onReadObsidianConfig() }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Folder, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.qd_settings_read_obsidian))
                 }
 
                 SettingsDivider()
@@ -1503,8 +1597,8 @@ private fun DiaryStorageTab(
 
                 AnimatedSettingsVisibility(visible = useCustomObsidianConfigPath) {
                 OutlinedTextField(
-                    value = folderDraft,
-                    onValueChange = { folderDraft = it },
+                    value = obsidianConfigFolder,
+                    onValueChange = onObsidianConfigFolderChange,
                     label = { Text(stringResource(R.string.qd_ob_config_folder)) },
                     supportingText = { Text(stringResource(R.string.qd_ob_config_folder_hint)) },
                     modifier = Modifier.fillMaxWidth(),
@@ -1517,14 +1611,20 @@ private fun DiaryStorageTab(
                 )
                 }
                 SettingsDivider()
+                Button(onClick = { onConfigChange { copy(obsidianConfigFolder = obsidianConfigFolder.trim()) }; onReadObsidianConfig() }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Folder, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.qd_settings_read_obsidian))
+                }
+                SettingsDivider()
                 Text(
                     text = stringResource(R.string.qd_settings_config_path),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = SettingsContentInset),
                 )
-                val effectiveFolder = com.quickdaily.ObsidianConfigFolderPolicy.effectiveName(useCustomObsidianConfigPath, config.obsidianConfigFolder)
-                val defaultConfigPath = "${vaultPath.trimEnd('/')}/$effectiveFolder/daily-notes.json"
+                val effectiveFolder = com.quickdaily.ObsidianConfigFolderPolicy.effectiveName(useCustomObsidianConfigPath, obsidianConfigFolder)
+                val defaultConfigPath = "${vaultDisplayPath.trimEnd('/')}/$effectiveFolder/daily-notes.json"
                 val configPathText = if (!useCustomObsidianConfigPath) {
                     defaultConfigPath
                 } else if (obsidianConfigUri.isBlank()) {
@@ -1692,8 +1792,8 @@ private fun DiaryStorageTab(
                     }))
                     ObsidianConfigValue(stringResource(R.string.qd_settings_attachment_folder), when {
                         config.imageStoragePath.isEmpty() -> stringResource(R.string.qd_ob_root)
-                        config.imageStoragePath == "." -> stringResource(R.string.qd_ob_same_folder)
-                        config.imageStoragePath.startsWith("./") -> stringResource(R.string.qd_ob_subfolder, config.imageStoragePath.removePrefix("./"))
+                        config.imageStoragePath == "." || config.imageStoragePath == "./" -> stringResource(R.string.qd_ob_same_folder)
+                        config.imageStoragePath.startsWith("./") -> stringResource(R.string.qd_ob_subfolder, config.imageStoragePath.removePrefix("./").trimEnd('/'))
                         else -> config.imageStoragePath
                     })
                 } else {
@@ -1725,16 +1825,25 @@ private fun DiaryStorageTab(
                     "custom" -> { val f = config.imageCustomNamingFormat.ifEmpty { "image.jpg" }; f.replace("{filename}", "image").replace("{ext}", ".jpg") }
                     else -> "image.jpg"
                 }
+                val exampleDir = when {
+                    imageStoragePath.isBlank() || imageStoragePath == "/" -> ""
+                    imageStoragePath == "." || imageStoragePath == "./" -> diaryFolder.trim('/')
+                    imageStoragePath.startsWith("./") -> listOf(
+                        diaryFolder.trim('/'),
+                        imageStoragePath.removePrefix("./").trim('/'),
+                    ).filter(String::isNotBlank).joinToString("/")
+                    else -> imageStoragePath.trim('/')
+                }
                 SettingsDivider()
                 Text(
-                    text = stringResource(R.string.qd_settings_attachment_example, vaultPath, imageStoragePath, exampleName),
+                    text = stringResource(R.string.qd_settings_attachment_example, vaultDisplayPath, exampleDir, exampleName),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                     modifier = Modifier.padding(horizontal = SettingsContentInset),
                 )
             }
         }
-        Button(onClick = { onConfigChange { copy(obsidianConfigFolder = folderDraft) }; onSave() }, modifier = Modifier.fillMaxWidth(), enabled = vaultEnabled) {
+        Button(onClick = { onConfigChange { copy(obsidianConfigFolder = obsidianConfigFolder.trim()) }; onSave() }, modifier = Modifier.fillMaxWidth(), enabled = vaultEnabled) {
             Icon(Icons.Default.Check, null, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.qd_settings_save_return))
@@ -3997,10 +4106,12 @@ private fun LanguageSettingsSection(context: android.content.Context) {
 @Composable
 private fun OtherTab(
     vaultPath: String,
+    vaultDisplayPath: String,
     syncState: State<com.quickdaily.ObsidianSyncState>,
     obsidianVaultId: String,
     obsidianConfigUri: String,
     useCustomObsidianConfigPath: Boolean,
+    obsidianConfigFolder: String,
     diaryFolder: String,
     dateFormat: String,
     templatePath: String,
@@ -4009,6 +4120,7 @@ private fun OtherTab(
     obsidianDetected: Boolean,
     obsidianMsg: String,
     onVaultPathChange: (String) -> Unit,
+    onObsidianConfigFolderChange: (String) -> Unit,
     onObsidianVaultIdChange: (String) -> Unit,
     onDiaryFolderChange: (String) -> Unit,
     onDateFormatChange: (String) -> Unit,
@@ -4065,14 +4177,16 @@ private fun OtherTab(
         CollapsibleSettingsSection(
             title = stringResource(R.string.qd_settings_path_config),
             initiallyExpanded = false,
-            summary = vaultPath.ifBlank { stringResource(R.string.qd_settings_vault_not_set) },
+            summary = vaultDisplayPath.ifBlank { stringResource(R.string.qd_settings_vault_not_set) },
         ) {
             DiaryStorageTab(
                 syncState = syncState,
                 vaultPath = vaultPath,
+                vaultDisplayPath = vaultDisplayPath,
                 obsidianVaultId = obsidianVaultId,
                 obsidianConfigUri = obsidianConfigUri,
                 useCustomObsidianConfigPath = useCustomObsidianConfigPath,
+                obsidianConfigFolder = obsidianConfigFolder,
                 diaryFolder = diaryFolder,
                 dateFormat = dateFormat,
                 templatePath = templatePath,
@@ -4081,6 +4195,7 @@ private fun OtherTab(
                 obsidianDetected = obsidianDetected,
                 obsidianMsg = obsidianMsg,
                 onVaultPathChange = onVaultPathChange,
+                onObsidianConfigFolderChange = onObsidianConfigFolderChange,
                 onObsidianVaultIdChange = onObsidianVaultIdChange,
                 onDiaryFolderChange = onDiaryFolderChange,
                 onDateFormatChange = onDateFormatChange,
@@ -4249,12 +4364,20 @@ private fun OtherTab(
                 val coolapkA = buildAnnotatedString {
                     withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)) { append("酷安社区 @附近的人") }
                 }
-                ClickableText(text = coolapkA, onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.coolapk.com/u/400522"))) })
+                ClickableText(text = coolapkA, onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.coolapk.com/u/400522")))
+                    }.onFailure { BetaLogger.logException("Settings/About", "open_coolapk_failed", it) }
+                })
 
                 val githubA = buildAnnotatedString {
                     withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)) { append("GitHub @IvanTszan") }
                 }
-                ClickableText(text = githubA, onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/agarcabin/QuickDaily"))) })
+                ClickableText(text = githubA, onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/agarcabin/QuickDaily")))
+                    }.onFailure { BetaLogger.logException("Settings/About", "open_github_failed", it) }
+                })
 
                 val qqA = buildAnnotatedString {
                     withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)) { append("QQ群：1050092886") }
@@ -4270,7 +4393,7 @@ private fun OtherTab(
 
                 Text("更新内容：", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
                 if (showAllChangelog) {
-                Text(CHANGELOG_2_0_1 + "\n\n" + CHANGELOG_2_0 + "\n\n" + CHANGELOG_1_9 + "\n\n" +
+                Text(CHANGELOG_2_0_3 + "\n\n" + CHANGELOG_2_0_2 + "\n\n" + CHANGELOG_2_0_1 + "\n\n" + CHANGELOG_2_0 + "\n\n" + CHANGELOG_1_9 + "\n\n" +
                     "1.8:\n" +
                     "• 新增 小部件大小调整支持自适应\n" +
                     "• 新增 任务小部件滴声开关\n" +
@@ -4353,7 +4476,7 @@ private fun OtherTab(
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 } else {
                 Text(
-                        CHANGELOG_2_0_1,
+                        CHANGELOG_2_0_3,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     )

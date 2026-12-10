@@ -80,6 +80,15 @@ internal object FileSaveTestHooks {
     @Volatile
     var abortAfterJournalStage: FileSaveStage? = null
 
+    @Volatile
+    var safTextReader: ((String) -> String?)? = null
+
+    @Volatile
+    var safExistsReader: ((String) -> Boolean)? = null
+
+    @Volatile
+    var safLastModifiedReader: ((String) -> Long)? = null
+
     fun clear() {
         fingerprintReader = null
         safCreator = null
@@ -88,6 +97,9 @@ internal object FileSaveTestHooks {
         afterTargetWrite = null
         backupWriter = null
         abortAfterJournalStage = null
+        safTextReader = null
+        safExistsReader = null
+        safLastModifiedReader = null
     }
 }
 
@@ -183,11 +195,22 @@ object FileUtil {
 
     fun readResult(path: String): ReadResult {
         if (isSafBackedPath(path)) {
-            val context = StorageContextHolder.get()
-                ?: return ReadResult.Error(IllegalStateException("SAF context unavailable"))
-            if (!VaultStorage.exists(context, path)) return ReadResult.NotFound
-            return VaultStorage.readText(context, path)?.let(ReadResult::Success)
-                ?: ReadResult.Error(IllegalStateException("SAF document cannot be read"))
+            return try {
+                FileSaveTestHooks.safTextReader?.let { reader ->
+                    return reader(path)?.let(ReadResult::Success) ?: ReadResult.NotFound
+                }
+                val context = StorageContextHolder.get()
+                    ?: return ReadResult.Error(IllegalStateException("SAF context unavailable"))
+                val document = VaultStorage.documentForPath(context, path)
+                if (document == null || !document.exists()) {
+                    ReadResult.NotFound
+                } else {
+                    VaultStorage.readText(context, document)?.let(ReadResult::Success)
+                        ?: ReadResult.Error(IllegalStateException("SAF document cannot be read"))
+                }
+            } catch (e: Exception) {
+                ReadResult.Error(e)
+            }
         }
         val file = File(path)
         if (!file.exists()) return ReadResult.NotFound
@@ -219,9 +242,11 @@ object FileUtil {
 
     /** Reads a stable content fingerprint for external-edit detection. */
     fun fingerprint(path: String): FileFingerprint? {
-        FileSaveTestHooks.fingerprintReader?.let { return it(path) }
+        FileSaveTestHooks.fingerprintReader?.let { return runCatching { it(path) }.getOrNull() }
         if (isSafBackedPath(path)) {
-            return StorageContextHolder.get()?.let { VaultStorage.fingerprint(it, path) }
+            return runCatching {
+                StorageContextHolder.get()?.let { VaultStorage.fingerprint(it, path) }
+            }.getOrNull()
         }
         val file = File(path)
         if (!file.exists()) return FileFingerprint(false, 0L, "", 0L, null)
@@ -253,32 +278,45 @@ object FileUtil {
 
     internal fun readBytes(path: String): ByteArray? {
         if (isSafBackedPath(path)) {
-            return StorageContextHolder.get()?.let { VaultStorage.readBytes(it, path) }
+            return runCatching {
+                StorageContextHolder.get()?.let { VaultStorage.readBytes(it, path) }
+            }.getOrNull()
         }
         return runCatching { File(path).takeIf { it.isFile }?.readBytes() }.getOrNull()
     }
 
     fun exists(path: String): Boolean = if (isSafBackedPath(path)) {
-        StorageContextHolder.get()?.let { VaultStorage.exists(it, path) } == true
+        runCatching {
+            FileSaveTestHooks.safExistsReader?.invoke(path)
+                ?: (StorageContextHolder.get()?.let { VaultStorage.exists(it, path) } == true)
+        }.getOrDefault(false)
     } else {
-        File(path).exists()
+        runCatching { File(path).exists() }.getOrDefault(false)
     }
 
     fun isDirectory(path: String): Boolean = if (isSafBackedPath(path)) {
-        StorageContextHolder.get()?.let { VaultStorage.isDirectory(it, path) } == true
+        runCatching {
+            StorageContextHolder.get()?.let { VaultStorage.isDirectory(it, path) } == true
+        }.getOrDefault(false)
     } else {
-        File(path).isDirectory
+        runCatching { File(path).isDirectory }.getOrDefault(false)
     }
 
     /** 返回文件最后修改时间戳；不存在返回 0 */
     fun canWrite(path: String): Boolean = if (isSafBackedPath(path)) {
-        StorageContextHolder.get()?.let { VaultStorage.canWrite(it, path) } == true
+        runCatching {
+            StorageContextHolder.get()?.let { VaultStorage.canWrite(it, path) } == true
+        }.getOrDefault(false)
     } else {
         runCatching { File(path).isFile && File(path).canWrite() }.getOrDefault(false)
     }
 
     fun lastModified(path: String): Long = if (isSafBackedPath(path)) {
-        StorageContextHolder.get()?.let { VaultStorage.lastModified(it, path) } ?: 0L
+        runCatching {
+            FileSaveTestHooks.safLastModifiedReader?.invoke(path)
+                ?: StorageContextHolder.get()?.let { VaultStorage.lastModified(it, path) }
+                ?: 0L
+        }.getOrDefault(0L)
     } else {
         runCatching { File(path).lastModified() }.getOrDefault(0L)
     }

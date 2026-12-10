@@ -136,12 +136,22 @@ fun EditorScreen(
     }
     val allTags = completionIndex?.tags.orEmpty()
     val view = LocalView.current
-    val title = remember(todayPath) {
-        val fileName = SafDocumentPath.leafName(context, todayPath)
-            ?: SafDocumentPath.leafName(todayPath)
+    val initialTitle = remember(todayPath) {
+        val fileName = SafDocumentPath.leafName(todayPath)
             ?: todayPath.substringAfterLast('/').takeIf { it.isNotBlank() }
             ?: "QuickDaily"
         fileName.removeSuffix(".md").ifBlank { "QuickDaily" }
+    }
+    val title by produceState(initialValue = initialTitle, todayPath) {
+        value = initialTitle
+        if (SafDocumentPath.isPath(todayPath)) {
+            val resolved = withContext(Dispatchers.IO) {
+                runCatching { SafDocumentPath.leafName(context, todayPath) }.getOrNull()
+            }
+            if (!resolved.isNullOrBlank()) {
+                value = resolved.removeSuffix(".md").ifBlank { "QuickDaily" }
+            }
+        }
     }
     val clipboardManager = LocalClipboardManager.current
     DisposableEffect(context, navBarColor) {
@@ -185,9 +195,10 @@ fun EditorScreen(
         appState.onContentChanged(next.text, forceUndoPoint = true)
     }
 
-    fun insertImage(uri: Uri) {
+    fun insertImage(uri: Uri, tempFile: java.io.File? = null) {
         scope.launch(Dispatchers.IO) {
             val link = runCatching { EditorMediaUtil.imageLink(context, uri, appState.todayPath.value) }.getOrNull()
+            if (link != null) tempFile?.delete()
             withContext(Dispatchers.Main) {
                 if (link != null) applyInsertedLink(link)
             }
@@ -261,7 +272,7 @@ fun EditorScreen(
         val file = pendingCameraFile
         pendingCameraUri = null
         pendingCameraFile = null
-        if (success && uri != null) insertImage(uri)
+        if (success && uri != null) insertImage(uri, tempFile = file)
         else file?.delete()
     }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -323,30 +334,36 @@ fun EditorScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
             val mimeType = context.contentResolver.getType(uri) ?: "*/*"
+            val rules = com.quickdaily.ObsidianConfigSync.freshRules(context, config.vaultPath)
+            val source = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value, rules)
             val link = if (mimeType.startsWith("image/")) {
                 val links = ImageUtil.processImages(
                     context, listOf(uri), config.vaultPath,
-                    config.imageStoragePath, config.imageNamingFormat,
+                    rules.attachmentFolder, config.imageNamingFormat,
                     config.imageLinkFormat, config.imageCustomNamingFormat,
-                    sourceNote = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value),
+                    sourceNote = source,
+                    rules = rules,
                 )
                 links.firstOrNull() ?: return@launch
             } else {
-                val storagePath = config.imageStoragePath
-                val rules = com.quickdaily.ObsidianConfigSync.rules(context, config.vaultPath)
-                val source = com.quickdaily.ObsidianConfigSync.sourceNote(context, config.vaultPath, appState.todayPath.value, rules)
-                val dir = com.quickdaily.ObsidianLinkPolicy.attachmentDirectory(rules.attachmentFolder, source) ?: return@launch
-                val displayName = com.quickdaily.util.ImageUtil.getDisplayName(context, uri)
-                val ext = com.quickdaily.util.ImageUtil.getExtension(context, uri)
-                val fileName = com.quickdaily.util.ImageUtil.generateFileName(config.imageNamingFormat, displayName, ext, config.imageCustomNamingFormat)
-                val relativePath = if (dir.isNotEmpty()) dir + "/" + fileName else fileName
-                val copied = com.quickdaily.util.VaultPathUtil.resolve(config.vaultPath, relativePath)?.let { destination ->
-                    com.quickdaily.util.VaultStorage.copyUriToPath(context, uri, destination)
-                } == true
-                if (!copied) return@launch
-                com.quickdaily.ObsidianFileIndex.added(config.vaultPath, relativePath)
-                runCatching { com.quickdaily.ObsidianLinkPolicy.link(source, relativePath, rules,
-                    knownPaths = com.quickdaily.ObsidianFileIndex.paths(config.vaultPath)) }.getOrNull() ?: return@launch
+                val relativePath = com.quickdaily.util.ImageUtil.copyToVault(
+                    context = context,
+                    sourceUri = uri,
+                    vaultPath = config.vaultPath,
+                    storagePath = rules.attachmentFolder,
+                    namingFormat = config.imageNamingFormat,
+                    linkFormat = config.imageLinkFormat,
+                    customNamingFormat = config.imageCustomNamingFormat,
+                    sourceNote = source,
+                ) ?: return@launch
+                runCatching {
+                    com.quickdaily.ObsidianLinkPolicy.safeLink(
+                        source,
+                        relativePath,
+                        rules,
+                        knownPaths = com.quickdaily.ObsidianFileIndex.paths(config.vaultPath),
+                    )
+                }.getOrNull() ?: return@launch
             }
             withContext(Dispatchers.Main) {
                 val next = EditorMediaUtil.insertLink(
@@ -799,18 +816,26 @@ fun EditorScreen(
                             Button(onClick = appState::useDiskConflict) {
                                 Text(stringResource(R.string.qd_editor_use_disk_version))
                             }
-                            OutlinedButton(onClick = {
-                                val copyPath = appState.saveLocalConflictCopy()
-                                Toast.makeText(
-                                    context,
-                                    if (copyPath == null) {
-                                        context.getString(R.string.qd_editor_save_local_failed)
-                                    } else {
-                                        context.getString(R.string.qd_editor_local_saved_disk_loaded)
-                                    },
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }) {
+                            var savingConflictCopy by remember { mutableStateOf(false) }
+                            OutlinedButton(
+                                enabled = !savingConflictCopy,
+                                onClick = {
+                                    savingConflictCopy = true
+                                    scope.launch {
+                                        val copyPath = runCatching { appState.saveLocalConflictCopyAsync() }.getOrNull()
+                                        savingConflictCopy = false
+                                        Toast.makeText(
+                                            context,
+                                            if (copyPath == null) {
+                                                context.getString(R.string.qd_editor_save_local_failed)
+                                            } else {
+                                                context.getString(R.string.qd_editor_local_saved_disk_loaded)
+                                            },
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
+                                },
+                            ) {
                                 Text(stringResource(R.string.qd_editor_save_current_copy))
                             }
                         }

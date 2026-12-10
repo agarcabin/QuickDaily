@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import com.quickdaily.R
 import com.quickdaily.UiText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -98,10 +99,10 @@ object UpdateChecker {
      * @param context 用于读取/保存上次成功的镜像源（可为 null）
      * @param onProgress 回调（消息文本），在每次尝试新镜像源时触发
      */
-suspend fun checkUpdate(
+    suspend fun checkUpdate(
         currentVersion: String,
         context: Context? = null,
-    onProgress: (UiText) -> Unit = {}
+        onProgress: (UiText) -> Unit = {}
     ): UpdateResult {
         return withContext(Dispatchers.IO) {
             val errors = mutableListOf<SourceError>()
@@ -113,7 +114,7 @@ suspend fun checkUpdate(
                     R.string.qd_settings_checking_update_method,
                     listOf(index + 1, total, mirror.name),
                 )
-                onProgress(progressMsg)
+                withContext(Dispatchers.Main) { onProgress(progressMsg) }
 
                 try {
                     val result = when (mirror.type) {
@@ -143,6 +144,8 @@ suspend fun checkUpdate(
                             )
                         )
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     errors.add(SourceError(mirror.name, describeException(e)))
                 }
@@ -188,9 +191,11 @@ suspend fun checkUpdate(
                 val root = JSONObject(response)
                 val version = root.optString("version", "")
                 if (version.isNotEmpty()) {
-                    val releaseUrl = root.optString("url",
-                        "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest")
-                val body = root.optString("body", "发现新版本 $version") // localization-legacy: external release-body fallback
+                    val releaseUrl = root.optString(
+                        "url",
+                        "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest",
+                    )
+                    val body = root.optString("body", "发现新版本 $version") // localization-legacy: external release-body fallback
                     return Quadruple(version, releaseUrl, body, "")
                 }
             }
@@ -261,18 +266,52 @@ suspend fun checkUpdate(
     }
 
     /**
-     * 语义化版本比较：将 "v1.2.3" 或 "1.2.3" 拆为 [1,2,3] 逐段比较。 // localization-legacy: version parsing documentation
+     * 语义化版本比较：支持前后空白、v/V 前缀及预发布后缀比较。 // localization-legacy: version parsing documentation
      */
-    private fun isNewerVersion(remote: String, current: String): Boolean {
-        val remoteParts = remote.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        val currentParts = current.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        val maxLen = maxOf(remoteParts.size, currentParts.size)
+    internal fun isNewerVersion(remote: String, current: String): Boolean {
+        val parsedRemote = parseSemVer(remote)
+        val parsedCurrent = parseSemVer(current)
+        val maxLen = maxOf(parsedRemote.core.size, parsedCurrent.core.size)
         for (i in 0 until maxLen) {
-            val r = remoteParts.getOrElse(i) { 0 }
-            val c = currentParts.getOrElse(i) { 0 }
+            val r = parsedRemote.core.getOrElse(i) { 0 }
+            val c = parsedCurrent.core.getOrElse(i) { 0 }
             if (r != c) return r > c
         }
+        val rPre = parsedRemote.preRelease
+        val cPre = parsedCurrent.preRelease
+        if (rPre == null && cPre == null) return false
+        if (rPre == null) return true
+        if (cPre == null) return false
+        val maxPre = maxOf(rPre.size, cPre.size)
+        for (i in 0 until maxPre) {
+            val rId = rPre.getOrNull(i) ?: return false
+            val cId = cPre.getOrNull(i) ?: return true
+            if (rId == cId) continue
+            val rNum = rId.toIntOrNull()
+            val cNum = cId.toIntOrNull()
+            return when {
+                rNum != null && cNum != null -> rNum > cNum
+                rNum != null -> false
+                cNum != null -> true
+                else -> rId.compareTo(cId, ignoreCase = true) > 0
+            }
+        }
         return false
+    }
+
+    private data class ParsedSemVer(
+        val core: List<Int>,
+        val preRelease: List<String>?,
+    )
+
+    private fun parseSemVer(raw: String): ParsedSemVer {
+        val trimmed = raw.trim().removePrefix("v").removePrefix("V").substringBefore('+').trim()
+        val dashIndex = trimmed.indexOf('-')
+        val coreStr = if (dashIndex >= 0) trimmed.substring(0, dashIndex) else trimmed
+        val preStr = if (dashIndex >= 0) trimmed.substring(dashIndex + 1).trim().takeIf { it.isNotEmpty() } else null
+        val core = coreStr.split(".").map { it.trim().toIntOrNull() ?: 0 }
+        val preRelease = preStr?.split(".")?.map { it.trim() }?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
+        return ParsedSemVer(core, preRelease)
     }
 
     fun openReleasePage(context: Context, url: String) {

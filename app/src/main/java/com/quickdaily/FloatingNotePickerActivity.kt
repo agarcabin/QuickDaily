@@ -37,7 +37,7 @@ class FloatingNotePickerActivity : LocalizedComponentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             val links = EditorImageInsertPolicy.processInSelectionOrder(uris) { uri ->
-                runCatching { EditorMediaUtil.imageLink(this@FloatingNotePickerActivity, uri) }
+                runCatching { EditorMediaUtil.imageLink(this@FloatingNotePickerActivity, uri, activeTargetPath) }
                     .onFailure { error ->
                         BetaLogger.logException("FloatingNote/Picker", "image_process_failed uri=$uri", error)
                     }
@@ -94,12 +94,12 @@ class FloatingNotePickerActivity : LocalizedComponentActivity() {
             return@registerForActivityResult
         }
         lifecycleScope.launch(Dispatchers.IO) {
-            val link = runCatching { EditorMediaUtil.imageLink(this@FloatingNotePickerActivity, uri) }.getOrNull()
+            val link = runCatching { EditorMediaUtil.imageLink(this@FloatingNotePickerActivity, uri, activeTargetPath) }.getOrNull()
             withContext(Dispatchers.Main) {
                 if (link != null) {
                     FloatingNoteDraftStore.insertLink(this@FloatingNotePickerActivity, link, activeTargetPath)
                 } else {
-                    Toast.makeText(this@FloatingNotePickerActivity, getString(R.string.qd_editor_record_save_failed), Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@FloatingNotePickerActivity, getString(R.string.qd_editor_image_save_failed), Toast.LENGTH_SHORT).show()
                 }
                 file?.delete()
                 refreshOverlayAndFinish()

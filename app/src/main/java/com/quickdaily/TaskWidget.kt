@@ -49,7 +49,10 @@ class TaskWidget : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE ||
-            intent.action == AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED || intent.action == ACTION_REFRESH) {
+            intent.action == AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED ||
+            intent.action == ACTION_REFRESH ||
+            intent.action == ACTION_MIDNIGHT_REFRESH
+        ) {
             val result = goAsync()
             WidgetRefreshCoordinator.holdReceiver("tasks") { result.finish() }
         }
@@ -253,15 +256,14 @@ class TaskWidget : AppWidgetProvider() {
                 action = ACTION_REFRESH
                 putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
             }
-            views.setOnClickPendingIntent(
-                R.id.btn_refresh,
-                PendingIntent.getBroadcast(
-                    context,
-                    widgetId + 200,
-                    refreshIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-                ),
+            val refreshPi = PendingIntent.getBroadcast(
+                context,
+                widgetId + 200,
+                refreshIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            views.setOnClickPendingIntent(R.id.btn_refresh, refreshPi)
+            views.setOnClickPendingIntent(R.id.empty_view, refreshPi)
 
             val scopeIntent = Intent(context, TaskWidget::class.java).apply {
                 action = ACTION_SCOPE
@@ -273,7 +275,7 @@ class TaskWidget : AppWidgetProvider() {
                     context,
                     widgetId + 250,
                     scopeIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 ),
             )
 

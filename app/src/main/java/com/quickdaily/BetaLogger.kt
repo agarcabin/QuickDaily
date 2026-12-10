@@ -13,8 +13,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import com.quickdaily.util.VaultStoragePrefs
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object BetaLogger {
@@ -22,9 +23,13 @@ object BetaLogger {
     @Volatile private var logFile: File? = null
     @Volatile private var enabled = false
     private var headerWritten = false
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val dateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val fileDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeMutex = Mutex()
+
+    internal fun formatLogTimestamp(now: LocalDateTime = LocalDateTime.now()): String =
+        now.format(dateTimeFormatter)
 
     fun init(context: Context, source: String = "init") {
         try {
@@ -40,7 +45,7 @@ object BetaLogger {
 
     fun log(tag: String, message: String) {
         if (!enabled) return
-        val time = dateFormat.format(Date())
+        val time = formatLogTimestamp()
         val line = "[$time] [$tag] $message"
         android.util.Log.d("QD-Beta", line)
         ioScope.launch {
@@ -73,7 +78,7 @@ object BetaLogger {
                 return
             }
             val file = if (useExternal) {
-                val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                val date = LocalDate.now().format(fileDateFormatter)
                 val docsDir = ExternalStoragePaths.diagnosticsDirectory()
                 if (!docsDir.exists()) docsDir.mkdirs()
                 val migration = ExternalStoragePaths.migrateLegacyLogs()

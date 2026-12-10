@@ -1,16 +1,28 @@
 package com.quickdaily
 
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** A timed-out provider keeps its slot until it really returns. No unbounded IO-thread retries. */
-internal class BoundedLoader(private val timeoutMs: Long = 5_000, capacity: Int = 4) {
+internal class BoundedLoader(
+    private val timeoutMs: Long = 5_000,
+    capacity: Int = 4,
+    queueCapacity: Int = (capacity * 8).coerceAtLeast(16),
+) {
     private data class Entry(val input: Any, val result: CompletableFuture<Any>)
     private val active = mutableMapOf<String, Entry>()
-    private val executor = ThreadPoolExecutor(0, capacity, 30, TimeUnit.SECONDS, SynchronousQueue()) { runnable ->
+    private val executor = ThreadPoolExecutor(
+        capacity,
+        capacity,
+        30,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(queueCapacity),
+    ) { runnable ->
         Thread(runnable, "quickdaily-widget-io").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
     }
 
     @Suppress("UNCHECKED_CAST")

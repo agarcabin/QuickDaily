@@ -95,4 +95,10 @@ class WidgetContentLoaderTest {
         assertEquals(listOf("- [ ] **literal task**", "- [x] child"), items.map { it.text })
         assertTrue(items.all { !it.renderInlineMarkdown && it.lineIndex == -1 })
     }
+
+    @Test
+    fun defaultFilterFrontmatterMatchesMainEditorDefault() {
+        assertTrue(WidgetContentLoader.DEFAULT_FILTER_FRONTMATTER)
+        assertEquals(DiaryConfig().filterFrontmatter, WidgetContentLoader.DEFAULT_FILTER_FRONTMATTER)
+    }
 }

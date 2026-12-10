@@ -313,230 +313,128 @@ class MainActivity : LocalizedComponentActivity() {
     }
 
     private fun saveSharedDocumentsToDiary(text: String?, uris: List<Uri>) {
-        val prefs = getSharedPreferences("QuickDaily", 0)
         val vaultPath = VaultStoragePrefs.current(this).rootPath
         if (vaultPath.isBlank() || !hasStorageAccess()) {
             android.widget.Toast.makeText(this, getString(R.string.qd_main_share_setup_required), android.widget.Toast.LENGTH_LONG).show()
             return
         }
-        val shareRules = ObsidianConfigSync.rules(this, vaultPath)
-        lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                SharedDocumentImporter.import(
-                    context = this@MainActivity,
-                    uris = uris,
-                    vaultPath = vaultPath,
-                    storagePath = shareRules.attachmentFolder,
-                    rules = shareRules,
-                )
-            }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val shareRules = ObsidianConfigSync.freshRules(this@MainActivity, vaultPath)
+            val result = SharedDocumentImporter.import(
+                context = this@MainActivity,
+                uris = uris,
+                vaultPath = vaultPath,
+                storagePath = shareRules.attachmentFolder,
+                rules = shareRules,
+            )
             if (result.links.isEmpty()) {
-                android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_shared_file_save_failed), android.widget.Toast.LENGTH_LONG).show()
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_shared_file_save_failed), android.widget.Toast.LENGTH_LONG).show()
+                }
                 return@launch
             }
-            appendSharedBlockToDiary(text, result.links, vaultPath, shareRules)
-            android.widget.Toast.makeText(
-                this@MainActivity,
-                getString(R.string.qd_main_shared_files_saved, result.links.size, result.total),
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
+            val saved = appendSharedBlockToDiary(text, result.links, vaultPath, shareRules)
+            withContext(Dispatchers.Main) {
+                if (saved) {
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.qd_main_shared_files_saved, result.links.size, result.total),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.qd_main_shared_file_save_failed),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
         }
     }
 
-    private fun appendSharedBlockToDiary(text: String?, links: List<String>,
+    private fun appendSharedBlockToDiary(
+        text: String?,
+        links: List<String>,
         vaultPath: String = VaultStoragePrefs.current(this).rootPath,
-        shareRules: ObsidianRules = ObsidianConfigSync.rules(this, vaultPath)) {
+        shareRules: ObsidianRules = ObsidianConfigSync.rules(this, vaultPath),
+    ): Boolean {
         val prefs = getSharedPreferences("QuickDaily", 0)
         val diaryFolder = shareRules.diaryFolder
         val dateFormat = shareRules.dateFormat
         val timestampFormat = prefs.getString("timestamp_format", "list_time").orEmpty()
         val anchor = prefs.getString("anchor_text", "").orEmpty().trim()
-        val addAnchorIfMissing = prefs.getBoolean("add_anchor_if_missing", false)
-        val timestampOrder = prefs.getString("timestamp_order", "below").orEmpty()
-        val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, com.quickdaily.util.DateUtil.todayStr(dateFormat))) ?: return
+        val addAnchorIfMissing = prefs.getBoolean("add_anchor_if_missing", true)
+        val timestampOrder = prefs.getString("timestamp_order", "above").orEmpty()
+        val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, com.quickdaily.util.DateUtil.todayStr(dateFormat)))
+            ?: return false
         val lines = buildList {
             text?.takeIf(String::isNotBlank)?.let { value ->
-                add(when (timestampFormat) {
-                    "none" -> value
-                    "time_only" -> "${com.quickdaily.util.DateUtil.nowTimeStr()} $value"
-                    "time_only_seconds" -> "${com.quickdaily.util.DateUtil.nowTimeSecondsStr()} $value"
-                    "list" -> "- $value"
-                    "ordered" -> "1. $value"
-                    "list_time" -> "- ${com.quickdaily.util.DateUtil.nowTimeStr()} $value"
-                    "list_time_seconds" -> "- ${com.quickdaily.util.DateUtil.nowTimeSecondsStr()} $value"
-                    "date_time" -> "${com.quickdaily.util.DateUtil.nowDateTimeChineseStr()} $value"
-                    "list_date_time" -> "- ${com.quickdaily.util.DateUtil.nowDateTimeChineseStr()} $value"
-                    else -> value
-                })
+                add(SharedDiaryAppendPolicy.formatSharedTextLine(value, timestampFormat))
             }
             addAll(links)
         }
+        if (lines.isEmpty()) return false
         val mutationGuard = com.quickdaily.util.FileUtil.acquirePathMutation(path)
-        try {
+        val saved = try {
             val initialFingerprint = com.quickdaily.util.FileUtil.fingerprint(path)
-            var existing = com.quickdaily.util.FileUtil.read(path)
-            if (existing.isBlank()) {
+                ?: return false
+            val existing = when (val read = com.quickdaily.util.FileUtil.readResult(path)) {
+                is com.quickdaily.util.ReadResult.Success -> read.content
+                com.quickdaily.util.ReadResult.NotFound -> ""
+                is com.quickdaily.util.ReadResult.Error -> return false
+            }
+            val parsedExisting = com.quickdaily.util.ContentUtil.parseFrontmatter(existing)
+            val templateContent = if (existing.isEmpty() || (parsedExisting.hasFrontmatter && parsedExisting.body.isBlank())) {
                 val template = shareRules.templatePath
                 if (template.isNotBlank()) {
                     val templatePath = VaultPathUtil.resolveTarget(vaultPath, template) ?: template
-                    existing = com.quickdaily.util.FileUtil.readOrNull(templatePath).orEmpty()
-                }
-            }
-            val parsed = com.quickdaily.util.ContentUtil.parseFrontmatter(existing)
-            var body = if (parsed.hasFrontmatter) parsed.body else existing
-            if (anchor.isNotEmpty() && !body.contains(anchor) && addAnchorIfMissing) {
-                body = if (body.isEmpty() || body.endsWith('\n')) "$body$anchor\n" else "$body\n$anchor\n"
-            }
-            val newBody = if (timestampOrder == "below") {
-                DiaryAppendUtil.appendAtAnchorSectionEnd(body, anchor, lines)
-            } else if (anchor.isNotEmpty() && body.contains(anchor)) {
-                val index = body.indexOf(anchor) + anchor.length
-                body.substring(0, index) + "\n" + lines.joinToString("\n") + body.substring(index)
-            } else if (body.isEmpty()) {
-                lines.joinToString("\n") + "\n"
-            } else {
-                body.trimEnd() + "\n" + lines.joinToString("\n") + "\n"
-            }
-            val saveResult = com.quickdaily.util.FileUtil.saveTextResult(
-                path,
-                if (parsed.hasFrontmatter) com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, newBody) else newBody,
-                expectedFingerprint = initialFingerprint,
+                    com.quickdaily.util.FileUtil.readOrNull(templatePath)
+                } else null
+            } else null
+            val saveContent = SharedDiaryAppendPolicy.buildAppendedContent(
+                existing = existing,
+                templateContent = templateContent,
+                lines = lines,
+                anchor = anchor,
+                addAnchorIfMissing = addAnchorIfMissing,
+                timestampOrder = timestampOrder,
             )
-            if (!saveResult.succeeded) {
-                android.widget.Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.qd_main_shared_file_save_failed),
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
-                return
-            }
+            com.quickdaily.util.FileUtil.saveTextResult(
+                path,
+                saveContent,
+                expectedFingerprint = initialFingerprint,
+            ).succeeded
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            BetaLogger.logException("Share", "append_shared_block_failed path=$path", e)
+            false
         } finally {
             mutationGuard.close()
         }
-        WidgetRefreshHelper.refreshAll(this)
-        if (::appState.isInitialized) appState.reloadIfNewerOnDisk()
+        if (saved) {
+            WidgetRefreshHelper.refreshAll(this)
+            if (::appState.isInitialized) appState.reloadIfNewerOnDisk()
+        }
+        return saved
     }
 
     private fun saveSharedTextToDiary(text: String) {
-        val prefs = getSharedPreferences("QuickDaily", 0)
         val vaultPath = VaultStoragePrefs.current(this).rootPath
         if (vaultPath.isBlank()) {
             android.widget.Toast.makeText(this, getString(R.string.qd_main_vault_required), android.widget.Toast.LENGTH_SHORT).show()
             return
         }
-        
         val shareRules = ObsidianConfigSync.rules(this, vaultPath)
-        val diaryFolder = shareRules.diaryFolder
-        val dateFormat = shareRules.dateFormat
-        val timestampFormat = prefs.getString("timestamp_format", "list_time") ?: "list_time"
-        val addAnchorIfMissing = prefs.getBoolean("add_anchor_if_missing", false)
-        val timestampOrder = prefs.getString("timestamp_order", "below") ?: "below"
-        val anchor = (prefs.getString("anchor_text", "") ?: "").trim()
-        val d = com.quickdaily.util.DateUtil.todayStr(dateFormat)
-        val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, d)) ?: return
-
-        val mutationGuard = com.quickdaily.util.FileUtil.acquirePathMutation(path)
-        try {
-        val initialFingerprint = com.quickdaily.util.FileUtil.fingerprint(path)
-        val line = when (timestampFormat) {
-            "none" -> text
-            "time_only" -> "${com.quickdaily.util.DateUtil.nowTimeStr()} $text"
-            "time_only_seconds" -> "${com.quickdaily.util.DateUtil.nowTimeSecondsStr()} $text"
-            "list" -> "- $text"
-            "ordered" -> "1. $text"
-            "list_time" -> "- ${com.quickdaily.util.DateUtil.nowTimeStr()} $text"
-            "list_time_seconds" -> "- ${com.quickdaily.util.DateUtil.nowTimeSecondsStr()} $text"
-            "date_time" -> "${com.quickdaily.util.DateUtil.nowDateTimeChineseStr()} $text"
-            "list_date_time" -> "- ${com.quickdaily.util.DateUtil.nowDateTimeChineseStr()} $text"
-           else -> text
-       }
-
-        var existing = com.quickdaily.util.FileUtil.read(path)
-
-        // parse frontmatter, work on body only
-        var parsed = com.quickdaily.util.ContentUtil.parseFrontmatter(existing)
-        var body = if (parsed.hasFrontmatter) parsed.body else existing
-
-        // 今日文件不存在或为空时，从模板加载
-        if (existing.isEmpty() || (parsed.hasFrontmatter && parsed.body.isBlank())) {
-            val tplPathPref = shareRules.templatePath
-            if (tplPathPref.isNotBlank()) {
-                val tplPath = VaultPathUtil.resolveTarget(vaultPath, tplPathPref) ?: tplPathPref
-                val tplContent = com.quickdaily.util.FileUtil.readOrNull(tplPath)
-                if (tplContent != null && tplContent.isNotEmpty()) {
-                    existing = tplContent
+        lifecycleScope.launch(Dispatchers.IO) {
+            val saved = appendSharedBlockToDiary(text, emptyList(), vaultPath, shareRules)
+            withContext(Dispatchers.Main) {
+                if (saved) {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_shared_saved), android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_shared_file_save_failed), android.widget.Toast.LENGTH_LONG).show()
                 }
             }
-        }
-        // Re-parse body after potential template loading
-        if (body.isEmpty() && existing.isNotEmpty()) {
-            val reParsed = com.quickdaily.util.ContentUtil.parseFrontmatter(existing)
-            body = if (reParsed.hasFrontmatter) reParsed.body else existing
-        }
-
-        if (anchor.isNotEmpty() && !body.contains(anchor) && addAnchorIfMissing) {
-                val newBody = if (body.isNotEmpty() && !body.endsWith("\n")) {
-                    body + "\n$anchor\n"
-                } else {
-                    body + "$anchor\n"
-                }
-                if (parsed.hasFrontmatter) {
-                    existing = com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, newBody)
-                } else {
-                    existing = newBody
-                }
-            }
-            val workingContent = if (parsed.hasFrontmatter) body else existing
-            val nc = if (anchor.isNotEmpty() && workingContent.contains(anchor) && timestampOrder == "above") {
-                val idx = workingContent.indexOf(anchor) + anchor.length
-                val newBody = workingContent.substring(0, idx) + "\n" + line + workingContent.substring(idx)
-                if (parsed.hasFrontmatter) {
-                    com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, newBody)
-                } else {
-                    newBody
-                }
-            } else if (workingContent.isEmpty()) {
-                if (parsed.hasFrontmatter) {
-                    com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, "$line\n")
-                } else {
-                    "$line\n"
-                }
-            } else if (workingContent.endsWith("\n")) {
-                if (parsed.hasFrontmatter) {
-                    com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, workingContent + "$line\n")
-                } else {
-                    workingContent + "$line\n"
-                }
-            } else {
-                if (parsed.hasFrontmatter) {
-                    com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, workingContent + "\n$line\n")
-                } else {
-                    workingContent + "\n$line\n"
-                }
-            }
-            val saveResult = com.quickdaily.util.FileUtil.saveTextResult(
-                path,
-                nc,
-                expectedFingerprint = initialFingerprint,
-            )
-            if (!saveResult.succeeded) {
-                android.widget.Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.qd_main_shared_file_save_failed),
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
-                return
-            }
-        WidgetRefreshHelper.refreshAll(this)
-
-        // 刷新编辑器内容，让用户立即看到新加入的分享内容
-        if (::appState.isInitialized) {
-            appState.reloadIfNewerOnDisk()
-        }
-
-        android.widget.Toast.makeText(this, getString(R.string.qd_main_shared_saved), android.widget.Toast.LENGTH_SHORT).show()
-        } finally {
-            mutationGuard.close()
         }
     }
 
@@ -551,81 +449,46 @@ class MainActivity : LocalizedComponentActivity() {
             android.widget.Toast.makeText(this, getString(R.string.qd_main_vault_required), android.widget.Toast.LENGTH_SHORT).show()
             return
         }
-        val storagePath = prefs.getString("image_storage_path", "") ?: ""
-        val namingFormat = prefs.getString("image_naming_format", "timestamp_ext") ?: "timestamp_ext"
+        val namingFormat = prefs.getString("image_naming_format", "timestamp_original") ?: "timestamp_original"
         val linkFormat = prefs.getString("image_link_format", "described") ?: "described"
         val customNamingFormat = prefs.getString("image_custom_naming_format", "") ?: ""
-        val shareRules = ObsidianConfigSync.rules(this, vaultPath)
-        val diaryFolder = shareRules.diaryFolder
-        val dateFormat = shareRules.dateFormat
-        val textAnchor = (prefs.getString("anchor_text", "") ?: "").trim()
-        val addAnchorIfMissing = prefs.getBoolean("add_anchor_if_missing", false)
-        val timestampOrder = prefs.getString("timestamp_order", "below") ?: "below"
-        val d = com.quickdaily.util.DateUtil.todayStr(dateFormat)
-        val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, d)) ?: return
-
-        // 处理图片
-        val links = ImageUtil.processImages(this, uris, vaultPath, storagePath, namingFormat, linkFormat, customNamingFormat,
-            sourceNote = ObsidianConfigSync.sourceNote(this, vaultPath, path, shareRules), rules = shareRules)
-        if (links.isEmpty()) {
-            android.widget.Toast.makeText(this, getString(R.string.qd_main_copy_image_failed), android.widget.Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // 将图片引用插入日记（带 frontmatter 保护）
-        val mutationGuard = com.quickdaily.util.FileUtil.acquirePathMutation(path)
-        try {
-        val initialFingerprint = com.quickdaily.util.FileUtil.fingerprint(path)
-        var existing = com.quickdaily.util.FileUtil.read(path)
-        var parsed = com.quickdaily.util.ContentUtil.parseFrontmatter(existing)
-        var body = if (parsed.hasFrontmatter) parsed.body else existing
-
-        val anchor = textAnchor
-        var workingContent = body
-        if (anchor.isNotEmpty() && !workingContent.contains(anchor) && addAnchorIfMissing) {
-            workingContent = if (workingContent.isNotEmpty() && !workingContent.endsWith("\n")) {
-                workingContent + "\n$anchor\n"
-            } else {
-                workingContent + "$anchor\n"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val shareRules = ObsidianConfigSync.freshRules(this@MainActivity, vaultPath)
+            val diaryFolder = shareRules.diaryFolder
+            val dateFormat = shareRules.dateFormat
+            val d = com.quickdaily.util.DateUtil.todayStr(dateFormat)
+            val path = VaultPathUtil.resolve(vaultPath, VaultPathUtil.dailyRelativePath(diaryFolder, d))
+            if (path == null) {
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_copy_image_failed), android.widget.Toast.LENGTH_SHORT).show()
+                }
+                return@launch
             }
-        }
-
-        val newBody = if (timestampOrder == "below") {
-            DiaryAppendUtil.appendAtAnchorSectionEnd(workingContent, anchor, links)
-        } else if (anchor.isNotEmpty() && workingContent.contains(anchor)) {
-            val idx = workingContent.indexOf(anchor) + anchor.length
-            workingContent.substring(0, idx) + "\n" + links.joinToString("\n") + workingContent.substring(idx)
-        } else if (workingContent.isEmpty()) {
-            links.joinToString("\n") + "\n"
-        } else if (workingContent.endsWith("\n")) {
-            "$workingContent${links.joinToString("\n")}\n"
-        } else {
-            "$workingContent\n${links.joinToString("\n")}\n"
-        }
-
-        val saveContent = if (parsed.hasFrontmatter) {
-            com.quickdaily.util.ContentUtil.reconstructWithFrontmatter(parsed.frontmatter, newBody)
-        } else {
-            newBody
-        }
-        val saveResult = com.quickdaily.util.FileUtil.saveTextResult(
-            path,
-            saveContent,
-            expectedFingerprint = initialFingerprint,
-        )
-        if (!saveResult.succeeded) {
-            android.widget.Toast.makeText(
+            val links = ImageUtil.processImages(
                 this@MainActivity,
-                getString(R.string.qd_main_shared_file_save_failed),
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
-        WidgetRefreshHelper.refreshAll(this)
-
-        android.widget.Toast.makeText(this, getString(R.string.qd_main_images_saved, links.size), android.widget.Toast.LENGTH_SHORT).show()
-        } finally {
-            mutationGuard.close()
+                uris,
+                vaultPath,
+                shareRules.attachmentFolder,
+                namingFormat,
+                linkFormat,
+                customNamingFormat,
+                sourceNote = ObsidianConfigSync.sourceNote(this@MainActivity, vaultPath, path, shareRules),
+                rules = shareRules,
+            )
+            if (links.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_copy_image_failed), android.widget.Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+            val saved = appendSharedBlockToDiary(null, links, vaultPath, shareRules)
+            withContext(Dispatchers.Main) {
+                if (saved) {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_images_saved, links.size), android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    android.widget.Toast.makeText(this@MainActivity, getString(R.string.qd_main_shared_file_save_failed), android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 

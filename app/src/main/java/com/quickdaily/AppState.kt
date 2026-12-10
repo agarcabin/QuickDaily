@@ -145,9 +145,91 @@ internal object EditorConflictPolicy {
         writeSucceeded && savedVersion == currentVersion
 }
 
+internal data class EditorUndoTransition(
+    val content: String,
+    val nextVersion: Long,
+    val isDirty: Boolean,
+    val canUndo: Boolean,
+    val canRedo: Boolean,
+    val remainingCount: Int,
+)
+
+internal class EditorUndoController(private val maxHistory: Int = 50) {
+    private val undoStack = mutableListOf<String>()
+    private val redoStack = mutableListOf<String>()
+    private var lastPushTime = 0L
+
+    val canUndo: Boolean get() = undoStack.isNotEmpty()
+    val canRedo: Boolean get() = redoStack.isNotEmpty()
+
+    fun recordUndoPoint(
+        currentContent: String,
+        force: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!force && nowMs - lastPushTime < 1500) {
+            redoStack.clear()
+            return
+        }
+        lastPushTime = if (force) 0L else nowMs
+        undoStack.add(currentContent)
+        if (undoStack.size > maxHistory) undoStack.removeAt(0)
+        redoStack.clear()
+    }
+
+    fun undo(
+        isLoaded: Boolean,
+        hasLoadError: Boolean,
+        currentContent: String,
+        currentVersion: Long,
+    ): EditorUndoTransition? {
+        if (!isLoaded || hasLoadError || undoStack.isEmpty()) return null
+        redoStack.add(currentContent)
+        if (redoStack.size > maxHistory) redoStack.removeAt(0)
+        val restored = undoStack.removeAt(undoStack.lastIndex)
+        lastPushTime = 0L
+        return EditorUndoTransition(
+            content = restored,
+            nextVersion = currentVersion + 1L,
+            isDirty = true,
+            canUndo = undoStack.isNotEmpty(),
+            canRedo = redoStack.isNotEmpty(),
+            remainingCount = undoStack.size,
+        )
+    }
+
+    fun redo(
+        isLoaded: Boolean,
+        hasLoadError: Boolean,
+        currentContent: String,
+        currentVersion: Long,
+    ): EditorUndoTransition? {
+        if (!isLoaded || hasLoadError || redoStack.isEmpty()) return null
+        undoStack.add(currentContent)
+        if (undoStack.size > maxHistory) undoStack.removeAt(0)
+        val restored = redoStack.removeAt(redoStack.lastIndex)
+        lastPushTime = 0L
+        return EditorUndoTransition(
+            content = restored,
+            nextVersion = currentVersion + 1L,
+            isDirty = true,
+            canUndo = undoStack.isNotEmpty(),
+            canRedo = redoStack.isNotEmpty(),
+            remainingCount = redoStack.size,
+        )
+    }
+
+    fun clear() {
+        undoStack.clear()
+        redoStack.clear()
+        lastPushTime = 0L
+    }
+}
+
 private data class EditorSaveSnapshot(
     val path: String,
     val saveContent: String,
+    val isEmptyBody: Boolean,
     val contentVersion: Long,
     val lastLoadedMtime: Long,
     val lastLoadedFingerprint: FileFingerprint?,
@@ -264,9 +346,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
     private var loadGeneration = 0L
 
     // ── Undo/Redo ────────────────────────────────────────
-    private val _undoStack = mutableListOf<String>()
-    private val _redoStack = mutableListOf<String>()
-    private var _lastUndoPushTime = 0L
+    private val undoController = EditorUndoController()
     private val _canUndo = MutableStateFlow(false)
     val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
     private val _canRedo = MutableStateFlow(false)
@@ -771,11 +851,9 @@ class AppState(application: Application) : AndroidViewModel(application) {
                         _editorConflict.value = null
                         _frontmatter.value = parsed.frontmatter
                         _diaryContent.value = if (parsed.hasFrontmatter && cfg.filterFrontmatter) parsed.body else loaded.rawContent
-                        _undoStack.clear()
-                        _redoStack.clear()
+                        undoController.clear()
                         _canUndo.value = false
                         _canRedo.value = false
-                        _lastUndoPushTime = 0L
                         _editorLoadError.value = null
                         _isLoaded.value = true
                         autoSave?.cancel()
@@ -809,6 +887,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
     fun reloadIfNewerOnDisk() {
         if (_config.value.vaultPath.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
+            try {
             val request = synchronized(loadLock) {
                 _todayPath.value.takeIf { it.isNotEmpty() }?.let { path ->
                     EditorReloadSnapshot(
@@ -950,6 +1029,11 @@ class AppState(application: Application) : AndroidViewModel(application) {
             } else {
                 BetaLogger.log("ReloadIfNewer", "discarded_stale_reload generation=${request.generation} path=${request.absolutePath}")
             }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                runCatching { BetaLogger.logException("ReloadIfNewer", "reload_exception", error) }
+            }
         }
     }
 
@@ -1003,11 +1087,9 @@ class AppState(application: Application) : AndroidViewModel(application) {
             ignoredExternalMtime = 0L
             ignoredExternalFingerprint = null
             contentVersion += 1L
-            _undoStack.clear()
-            _redoStack.clear()
+            undoController.clear()
             _canUndo.value = false
             _canRedo.value = false
-            _lastUndoPushTime = 0L
             autoSave?.cancel()
         }
         BetaLogger.log("ReloadIfNewer", "conflict_resolved resolution=external path=${conflict.absolutePath}")
@@ -1026,6 +1108,10 @@ class AppState(application: Application) : AndroidViewModel(application) {
     }
 
     /** Save the dirty editor buffer beside the externally changed file, then reload the disk copy. */
+    suspend fun saveLocalConflictCopyAsync(): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        saveLocalConflictCopy()
+    }
+
     fun saveLocalConflictCopy(): String? {
         val snapshot = synchronized(loadLock) {
             val conflict = _editorConflict.value ?: return@synchronized null
@@ -1102,46 +1188,49 @@ class AppState(application: Application) : AndroidViewModel(application) {
     // ── Undo/Redo helpers ──────────────────────────────────
 
     fun saveUndoPoint(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        if (!force && now - _lastUndoPushTime < 1500) {
-            _redoStack.clear()
-            _canRedo.value = false
-            return
+        synchronized(loadLock) {
+            undoController.recordUndoPoint(_diaryContent.value, force)
+            _canUndo.value = undoController.canUndo
+            _canRedo.value = undoController.canRedo
         }
-        _lastUndoPushTime = if (force) 0L else now
-        _undoStack.add(_diaryContent.value)
-        if (_undoStack.size > 50) _undoStack.removeAt(0)
-        _redoStack.clear()
-        _canUndo.value = _undoStack.isNotEmpty()
-        _canRedo.value = false
     }
 
     fun undo() {
-        if (_undoStack.isEmpty()) return
-        val currentContent = _diaryContent.value
-        _redoStack.add(currentContent)
-        if (_redoStack.size > 50) _redoStack.removeAt(0)
-        val prevContent = _undoStack.removeAt(_undoStack.lastIndex)
-        _diaryContent.value = prevContent
-        _canUndo.value = _undoStack.isNotEmpty()
-        _canRedo.value = _redoStack.isNotEmpty()
-        _lastUndoPushTime = 0L
+        val transition = synchronized(loadLock) {
+            undoController.undo(
+                isLoaded = _isLoaded.value,
+                hasLoadError = _editorLoadError.value != null,
+                currentContent = _diaryContent.value,
+                currentVersion = contentVersion,
+            )?.also { result ->
+                _diaryContent.value = result.content
+                contentVersion = result.nextVersion
+                _isDirty.value = result.isDirty
+                _canUndo.value = result.canUndo
+                _canRedo.value = result.canRedo
+            }
+        } ?: return
         autoSave?.trigger()
-        BetaLogger.log("Undo", "restored_len=${prevContent.length} remaining=${_undoStack.size}")
+        BetaLogger.log("Undo", "restored_len=${transition.content.length} remaining=${transition.remainingCount}")
     }
 
     fun redo() {
-        if (_redoStack.isEmpty()) return
-        val currentContent = _diaryContent.value
-        _undoStack.add(currentContent)
-        if (_undoStack.size > 50) _undoStack.removeAt(0)
-        val nextContent = _redoStack.removeAt(_redoStack.lastIndex)
-        _diaryContent.value = nextContent
-        _canUndo.value = _undoStack.isNotEmpty()
-        _canRedo.value = _redoStack.isNotEmpty()
-        _lastUndoPushTime = 0L
+        val transition = synchronized(loadLock) {
+            undoController.redo(
+                isLoaded = _isLoaded.value,
+                hasLoadError = _editorLoadError.value != null,
+                currentContent = _diaryContent.value,
+                currentVersion = contentVersion,
+            )?.also { result ->
+                _diaryContent.value = result.content
+                contentVersion = result.nextVersion
+                _isDirty.value = result.isDirty
+                _canUndo.value = result.canUndo
+                _canRedo.value = result.canRedo
+            }
+        } ?: return
         autoSave?.trigger()
-        BetaLogger.log("Redo", "restored_len=${nextContent.length} remaining=${_redoStack.size}")
+        BetaLogger.log("Redo", "restored_len=${transition.content.length} remaining=${transition.remainingCount}")
     }
 
     fun scanTags() {
@@ -1179,12 +1268,6 @@ class AppState(application: Application) : AndroidViewModel(application) {
                 immediateResult = true
                 return@synchronized null
             }
-            // don't create empty file if diary hasn't been loaded yet
-            if (content.isEmpty() && path.isNotEmpty() && !FileUtil.exists(path)) {
-                BetaLogger.log("SaveNow", "skip saving empty content for new file")
-                immediateResult = false
-                return@synchronized null
-            }
             if (path.isBlank() || _editorConflict.value != null) {
                 if (_editorConflict.value != null) {
                     BetaLogger.log("SaveNow", "blocked_by_pending_conflict path=$path")
@@ -1201,6 +1284,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
             EditorSaveSnapshot(
                 path = path,
                 saveContent = saveContent,
+                isEmptyBody = content.isEmpty(),
                 contentVersion = contentVersion,
                 lastLoadedMtime = _lastLoadedMtime,
                 lastLoadedFingerprint = _lastLoadedFingerprint,
@@ -1230,9 +1314,14 @@ class AppState(application: Application) : AndroidViewModel(application) {
                 BetaLogger.log("SaveNow", "skip stale snapshot path=${snapshot.path}")
                 return@launch
             }
+            if (snapshot.isEmptyBody && !FileUtil.exists(snapshot.path)) {
+                BetaLogger.log("SaveNow", "skip saving empty content for new file")
+                return@launch
+            }
             val observedMtime = FileUtil.lastModified(snapshot.path)
             val observedFingerprint = FileUtil.fingerprint(snapshot.path)
             if (observedFingerprint == null) {
+                _lastSaveFailure.value = UiText.Resource(R.string.qd_editor_save_failed_generic)
                 BetaLogger.log("SaveNow", "blocked_by_unavailable_fingerprint path=${snapshot.path}")
                 return@launch
             }
@@ -1317,6 +1406,11 @@ class AppState(application: Application) : AndroidViewModel(application) {
                     "write_failed status=${saveResult.status} stage=${saveResult.stage} targetKey=${saveResult.targetKey}",
                 )
             }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _lastSaveFailure.value = error.saveFailureMessage()
+                runCatching { BetaLogger.logException("SaveNow", "save_exception path=${snapshot.path}", error) }
             } finally {
                 mutationGuard.close()
                 onComplete?.let { callback -> viewModelScope.launch { callback(completionResult) } }

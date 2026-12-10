@@ -311,6 +311,8 @@ class NoteEditActivity : LocalizedComponentActivity() {
     private var recordingFile: File? = null
     private var recordingStartedAt by mutableStateOf<Long?>(null)
     private var recordingElapsedMs by mutableStateOf(0L)
+    private var recoveryDialog: android.app.AlertDialog? = null
+    private val invalidAttachments = mutableStateListOf<Uri>()
     private var returnToHomeAfterClose = false
     private var sourceBounds: Rect? = null
     private var predictiveExitBounds: Rect? = null
@@ -431,6 +433,7 @@ class NoteEditActivity : LocalizedComponentActivity() {
         noteText = floatingDraft.text
         selectedImages.addAll(floatingDraft.selectedImages)
         pendingAttachments.addAll(floatingDraft.pendingAttachments)
+        invalidAttachments.addAll(floatingDraft.invalidAttachments)
         selectionRange = TextRange(floatingDraft.selectionStart, floatingDraft.selectionEnd)
         targetRelativePath = floatingDraft.targetRelativePath
         dialogTitle = if (fullScreen) {
@@ -553,7 +556,13 @@ class NoteEditActivity : LocalizedComponentActivity() {
                         NoteEditDialog(
                         text = noteText,
                         saving = noteSaveInProgress || closingEditor,
-                        onTextChange = { if (!noteSaveInProgress) noteText = it },
+                        onTextChange = {
+                            if (!noteSaveInProgress) {
+                                noteText = it
+                                syncFloatingDraft()
+                                FloatingNoteDraftStore.persistOrClear(this@NoteEditActivity, floatingDraft)
+                            }
+                        },
                         enterToSave = noteEnterToSave,
                         tagAutocomplete = noteTagAutocomplete,
                         wikilinkAutocomplete = noteWikilinkAutocomplete,
@@ -598,8 +607,9 @@ class NoteEditActivity : LocalizedComponentActivity() {
                         onHome = { closeFloatingEditor(openHomeAfterClose = true) },
                         onReturnToFloating = ::shrinkToFloating,
                         imageUris = selectedImages,
-                        hasAttachments = pendingAttachments.isNotEmpty(),
-                        attachmentUris = pendingAttachments,
+                        hasAttachments = pendingAttachments.isNotEmpty() || invalidAttachments.isNotEmpty(),
+                        attachmentUris = pendingAttachments + invalidAttachments,
+                        invalidAttachmentUris = invalidAttachments,
                         onPickImages = {
                             imagePicker.launch(arrayOf("image/*"))
                         },
@@ -637,13 +647,22 @@ class NoteEditActivity : LocalizedComponentActivity() {
                              )
                          },
 
-                         onRemoveImage = { index -> if (!noteSaveInProgress) selectedImages.removeAt(index) },
-                         onRemoveAttachment = { index ->
-                             if (!noteSaveInProgress) pendingAttachments.getOrNull(index)?.let { uri ->
-                                 pendingAttachments.remove(uri)
-                                 noteText = noteText.replace("![[${uri}]]", "")
+                         onRemoveImage = { index ->
+                             if (!noteSaveInProgress && selectedImages.removeAtSafe(index) != null) {
                                  syncFloatingDraft()
-                                 FloatingNoteDraftStore.persist(this@NoteEditActivity, floatingDraft)
+                                 FloatingNoteDraftStore.persistOrClear(this@NoteEditActivity, floatingDraft)
+                             }
+                         },
+                         onRemoveAttachment = { index ->
+                             if (!noteSaveInProgress) {
+                                 val allAttachments = pendingAttachments.toList() + invalidAttachments.toList()
+                                 allAttachments.getOrNull(index)?.let { uri ->
+                                     pendingAttachments.remove(uri)
+                                     invalidAttachments.remove(uri)
+                                     noteText = noteText.replace("![[${uri}]]", "")
+                                     syncFloatingDraft()
+                                     FloatingNoteDraftStore.persistOrClear(this@NoteEditActivity, floatingDraft)
+                                 }
                              }
                          },
                         )
@@ -716,6 +735,7 @@ class NoteEditActivity : LocalizedComponentActivity() {
         if (success && uri != null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 val link = runCatching { EditorMediaUtil.imageLink(this@NoteEditActivity, uri, targetRelativePath) }.getOrNull()
+                if (link != null) file?.delete()
                 withContext(Dispatchers.Main) { if (link != null) insertMediaLink(link) }
             }
         } else {
@@ -845,6 +865,7 @@ class NoteEditActivity : LocalizedComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        ObsidianConfigSync.refreshAsync(this)
         intent.sourceBounds?.let { sourceBounds = Rect(it) }
         if (intent.getBooleanExtra(EXTRA_FULLSCREEN, false)) {
             BetaLogger.log("FloatingNote/Fullscreen", "activity reused fullscreen request")
@@ -895,6 +916,8 @@ class NoteEditActivity : LocalizedComponentActivity() {
         floatingDraft.selectedImages.addAll(selectedImages)
         floatingDraft.pendingAttachments.clear()
         floatingDraft.pendingAttachments.addAll(pendingAttachments)
+        floatingDraft.invalidAttachments.clear()
+        floatingDraft.invalidAttachments.addAll(invalidAttachments)
         floatingDraft.source = floatingSource
         floatingDraft.sourceBounds = sourceBounds
         floatingDraft.rememberTarget = rememberTarget
@@ -957,24 +980,20 @@ class NoteEditActivity : LocalizedComponentActivity() {
         predictiveExitBounds = null
     }
 
-    private fun titleForCurrentMode(baseTitle: String): String {
-        val normalized = withoutQuickRecordSuffix(baseTitle)
-        return if (fullScreen) {
-            "$normalized \${getString(R.string.qd_editor_quick_capture_suffix)}"
-        } else {
-            normalized
-        }
-    }
+    private fun titleForCurrentMode(baseTitle: String): String =
+        NoteEditTitlePolicy.formatTitle(
+            baseTitle = baseTitle,
+            fullScreen = fullScreen,
+            quickCaptureSuffix = getString(R.string.qd_editor_quick_capture_suffix),
+            fallbackTitle = getString(R.string.qd_editor_floating_title),
+        )
 
-    private fun withoutQuickRecordSuffix(title: String): String {
-        var normalized = title.trim()
-        val suffixes = listOf(getString(R.string.qd_editor_quick_capture_suffix), "\u901f\u5F55")
-        while (suffixes.any { normalized.endsWith(it) }) {
-            val suffix = suffixes.first { normalized.endsWith(it) }
-            normalized = normalized.removeSuffix(suffix).trimEnd()
-        }
-        return normalized.ifBlank { getString(R.string.qd_editor_floating_title) }
-    }
+    private fun withoutQuickRecordSuffix(title: String): String =
+        NoteEditTitlePolicy.stripQuickRecordSuffix(
+            title = title,
+            quickCaptureSuffix = getString(R.string.qd_editor_quick_capture_suffix),
+            fallbackTitle = getString(R.string.qd_editor_floating_title),
+        )
 
     private fun openFullScreen() {
         if (fullScreen || noteSaveInProgress) return
@@ -987,7 +1006,14 @@ class NoteEditActivity : LocalizedComponentActivity() {
         FloatingNoteDraftStore.persist(this, floatingDraft)
         val title = dialogTitle
             .takeIf { it.isNotBlank() }
-            ?.let { "${withoutQuickRecordSuffix(it)} \u901f\u5F55" }
+            ?.let {
+                NoteEditTitlePolicy.formatTitle(
+                    baseTitle = it,
+                    fullScreen = true,
+                    quickCaptureSuffix = getString(R.string.qd_editor_quick_capture_suffix),
+                    fallbackTitle = getString(R.string.qd_editor_floating_title),
+                )
+            }
         title?.let { dialogTitle = it }
         val currentCoachStep = floatingCoachStep
         if (currentCoachStep != null &&
@@ -1205,6 +1231,10 @@ class NoteEditActivity : LocalizedComponentActivity() {
     ) {
         stopRecording()
         if (noteSaveInProgress || closingEditor) return
+        if (invalidAttachments.isNotEmpty()) {
+            showSaveRecovery(UiText.Resource(R.string.qd_editor_attachment_save_failed))
+            return
+        }
         if (!hasRealContent(text) && selectedImages.isEmpty() && pendingAttachments.isEmpty()) {
             FloatingNoteDraftStore.clear(this, targetRelativePath)
             finishEditor(openHomeAfterClose, animateToWidget = animateToWidget)
@@ -1231,12 +1261,13 @@ class NoteEditActivity : LocalizedComponentActivity() {
                     if (!request.matches(noteText.trim(), selectedImages.toList(), pendingAttachments.toList(), targetRelativePath)) return@launch
                     val clearDraft = FloatingNoteDraftStore.prepareClear(this@NoteEditActivity, request.target)
                     if (!withContext(Dispatchers.IO) { clearDraft.commit() }) {
-                        showFloatingNoteRecovery(this@NoteEditActivity, UiText.Resource(R.string.qd_save_draft_failed), onKeepDraft = { persistDraftAndFinish() })
+                        showSaveRecovery(UiText.Resource(R.string.qd_save_draft_failed))
                         return@launch
                     }
                     if (closingEditor || isFinishing || isDestroyed) return@launch
                     selectedImages.clear()
                     pendingAttachments.clear()
+                    invalidAttachments.clear()
                     FloatingNoteSaveReceipts(this@NoteEditActivity).acknowledge(request.path)
                     Toast.makeText(this@NoteEditActivity, getString(R.string.qd_editor_saved), Toast.LENGTH_SHORT).show()
                     val openedObsidian = FloatingNoteObsidianLauncher.openAfterSuccessfulSave(
@@ -1255,8 +1286,8 @@ class NoteEditActivity : LocalizedComponentActivity() {
                 }
                 is FloatingNoteSaveResult.Failed -> {
                     BetaLogger.log("NoteEdit", "save failed messageType=${result.message::class.simpleName}")
-                    showFloatingNoteRecovery(this@NoteEditActivity, result.message,
-                        onKeepDraft = { persistDraftAndFinish() },
+                    showSaveRecovery(
+                        result.message,
                         onVerifiedRetry = if ((result.message as? UiText.Resource)?.resId == R.string.qd_save_unconfirmed) ({
                             FloatingNoteSaveReceipts(this@NoteEditActivity).acknowledge(request.path)
                             saveEditor()
@@ -1268,13 +1299,24 @@ class NoteEditActivity : LocalizedComponentActivity() {
                 throw error
             } catch (error: Exception) {
                 BetaLogger.logException("NoteEdit", "save_failed", error)
-                if (!closingEditor && !isFinishing) showFloatingNoteRecovery(this@NoteEditActivity,
-                    UiText.Resource(R.string.qd_editor_save_failed_generic), onKeepDraft = { persistDraftAndFinish() })
+                if (!closingEditor && !isFinishing) showSaveRecovery(
+                    UiText.Resource(R.string.qd_editor_save_failed_generic),
+                )
             } finally {
                 slowNotice.cancel()
                 noteSaveInProgress = false
             }
         }
+    }
+
+    private fun showSaveRecovery(message: UiText, onVerifiedRetry: (() -> Unit)? = null) {
+        recoveryDialog?.dismiss()
+        recoveryDialog = showFloatingNoteRecovery(
+            this@NoteEditActivity,
+            message,
+            onKeepDraft = { persistDraftAndFinish() },
+            onVerifiedRetry = onVerifiedRetry,
+        )
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {
@@ -1301,8 +1343,42 @@ class NoteEditActivity : LocalizedComponentActivity() {
     }
 
     override fun onDestroy() {
+        stopRecording(keepAttachment = false)
+        recoveryDialog?.dismiss()
+        recoveryDialog = null
         FloatingNoteTiming.mark("activity_destroy")
         super.onDestroy()
+    }
+}
+
+internal fun <T> MutableList<T>.removeAtSafe(index: Int): T? =
+    if (index in indices) removeAt(index) else null
+
+internal object NoteEditTitlePolicy {
+    fun stripQuickRecordSuffix(
+        title: String,
+        quickCaptureSuffix: String,
+        fallbackTitle: String,
+    ): String {
+        var normalized = title.trim()
+        val suffixes = listOf(quickCaptureSuffix, "\u901f\u5F55")
+            .filter { it.isNotBlank() }
+            .distinct()
+        while (suffixes.any { normalized.endsWith(it) }) {
+            val suffix = suffixes.first { normalized.endsWith(it) }
+            normalized = normalized.removeSuffix(suffix).trimEnd()
+        }
+        return normalized.ifBlank { fallbackTitle }
+    }
+
+    fun formatTitle(
+        baseTitle: String,
+        fullScreen: Boolean,
+        quickCaptureSuffix: String,
+        fallbackTitle: String,
+    ): String {
+        val normalized = stripQuickRecordSuffix(baseTitle, quickCaptureSuffix, fallbackTitle)
+        return if (fullScreen) "$normalized $quickCaptureSuffix" else normalized
     }
 }
 
