@@ -14,8 +14,8 @@
 <details>
 <summary>安装包与校验信息（可选查看）</summary>
 
-- 安装包文件：`QuickDaily-2.0.3.apk`（`versionCode = 92`，大小 `6,490,316` 字节，正式版签名与 2.0 / 2.0.1 / 2.0.2 一致，可直接覆盖安装）
-- APK SHA-256：`3e9167f9f6c3bf0f55837548a02ab3d765d714ba528b28b7b6daef2075b8b939`
+- 安装包文件：`QuickDaily-2.0.3.apk`（`versionCode = 93`，大小 `6,490,316` 字节，正式版签名与 2.0 / 2.0.1 / 2.0.2 一致，可直接覆盖安装）
+- APK SHA-256：`ad5d01cac1da6ba50fd24cd8886580e8d558d97b3de229fc52ed40d869a6c333`
 - 签名证书 SHA-256：`14952748ea7a4a7c60b2689cb1f952b0ee827cc90818bd8498bc9a2303cf9bd3`
 
 </details>

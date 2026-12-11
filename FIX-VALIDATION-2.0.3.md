@@ -3,7 +3,7 @@
 - **日期**：2026-12-10
 - **分支**：`release/2.0.3`
 - **基线**：`origin/codex/saf-settings-changelog`（`53d629670eb5a3a8134f97e816f06e6d96d9fbaf`，`2.0.2 / 89`）
-- **目标版本**：`2.0.3` / `versionCode = 92`（原位重发，较 91 追加屏蔽指定文本修复与多段 UI 遮挡修复）
+- **目标版本**：`2.0.3` / `versionCode = 93`（原位重发，较 92 修复行内部分屏蔽误删整行并通过一加真机 ADB 复测）
 
 ## 一、阶段二核心修复清单（P0 10 项 + P1 7 项）
 
@@ -101,3 +101,29 @@ git diff --check
 - **包信息**：`com.quickdaily`，`versionName = 2.0.3`，`versionCode = 92`，大小 `6,490,316` 字节，无 `debuggable` 标记。
 - **APK SHA-256**：`3e9167f9f6c3bf0f55837548a02ab3d765d714ba528b28b7b6daef2075b8b939`
 - **签名证书 SHA-256**：`14952748ea7a4a7c60b2689cb1f952b0ee827cc90818bd8498bc9a2303cf9bd3`
+
+## 七、原位重发真机回归修复与验收记录（`2.0.3 / versionCode = 93`，2026-12-11）
+
+### 修复项：行内部分屏蔽误删整行回归修复
+- **问题根因**：`2.0.3 / 92` 真机复测发现 `HiddenTextPolicy.applyDetailed()` 在执行 `matchDisplayVirtual()` 后会无条件对全部规则运行 `matchRawVirtual()`，且 `matchRawVirtual()` 对任意命中的行均追加整行 `DisplayRange(0, displayLength)`，导致单行纯文本（`PlainLeft SecretLink🎉 PlainRight`）或 Markdown 链接（`KeepLeft [SecretLink🎉](https://example.com) KeepRight`）在配置局部规则时整行正文被误抹除。
+- **修复落地**：
+  - `DisplayTextPolicy.kt`：新增 `SourceDisplaySegment` / `SourceDisplayMap` / `MappedDisplayText` 及 `InlineDisplayPolicy.renderMapped()`、`findInlineSourceOffset()`，构建行内 Markdown 原文到展示文本的精确字符偏移映射；`HiddenTextPolicy.applyDetailed()` 的 `matchRawVirtual()` 仅在原文匹配完整覆盖整行内容（含可选 BOM、前导缩进/Markdown 行前缀与行尾空白）时隐藏整行，局部匹配则通过 `SourceDisplayMap.mapRawRange()` 精确映射回对应展示区间，严禁将行内局部匹配升级为整行抹除。
+  - `MdRenderer.kt` / `WidgetDisplayPreparer.kt`：应用内预览、便签小部件（含 `  •  ` / ` ▍ ` 前缀偏移）与任务小部件统一透传 `sourceInlineOffset` 与 `sourceMap`，确保三端对显示文本规则（如 `SecretLink🎉`）及原文 Markdown 链接规则（如 `[SecretLink🎉](https://example.com)`）行为完全一致。
+- **新增与更新单测**：新增 **7 项** JVM 单元测试（`HiddenTextPolicyTest` +3、`MdRendererTest` +2、`WidgetDisplayPreparerTest` +2），并更新 `WidgetContentLoaderTest.orderedReadItemsRespectHiddenTextAndPlainMode` 同时验证局部屏蔽与整行屏蔽语义。
+
+### `2.0.3 / 93` 门禁与 Release APK 核查
+- **单元测试（`:app:testDebugUnitTest`）**：**381/381 通过**（较 92 基线 374 项新增 **7 项**，0 失败、0 错误、0 跳过）。
+- **Android Lint（`:app:lintDebug`）**：**0 Error、97 Warning**。
+- **本地化与格式门禁**：`:app:verifyLocalizationStrict`、`:app:verifyLocalizationSource`（0 findings）与 `git diff --check` 均通过。
+- **包信息**：`com.quickdaily`，`versionName = 2.0.3`，`versionCode = 93`，大小 `6,490,316` 字节，无 `debuggable` 标记。
+- **APK SHA-256**：`ad5d01cac1da6ba50fd24cd8886580e8d558d97b3de229fc52ed40d869a6c333`
+- **签名证书 SHA-256**：`14952748ea7a4a7c60b2689cb1f952b0ee827cc90818bd8498bc9a2303cf9bd3`
+
+### 一加 `PLZ110` 真机 ADB 复测结论（`92 -> 93`，全部 PASS）
+- **升级与冷启动**：`adb install -r` 覆盖安装成功，`dumpsys package com.quickdaily` 确认 `versionName=2.0.3` / `versionCode=93`，启动正常，`logcat` 无 `FATAL EXCEPTION` / ANR。
+- **隔离测试库实机预览（`/storage/emulated/0/Download/qd_qa_93_hidden_tmp`）**：
+  - 整行/整块屏蔽（任务 `- [ ] SecretTaskHidden 🔥` 含首尾多余换行、无序列表 `- SecretBulletHidden`、有序列表 `1. SecretOrderedHidden`、CRLF + 行尾双空格 + 内部空行块 `BlockHead  \r\n\r\nBlockTail`）全部彻底隐藏，无勾选框、`•`、`1.` 或 Emoji 残留；
+  - 行内部分屏蔽（规则 `SecretLink🎉`）：`PlainLeft  PlainRight` 与 `KeepLeft  KeepRight` 前后正文完整可见，中间 `SecretLink🎉` 及链接/Emoji 彻底隐藏；
+  - 行内原文链接屏蔽（规则 `[SecretLink🎉](https://example.com)`）：仅隐藏链接部分，保留 `KeepLeft  KeepRight` 且不影响纯文本行；
+  - 强停重启（`am force-stop com.quickdaily`）后 6 条规则持久保留且预览结果一致，`logcat` 无崩溃/ANR。
+- **现场恢复与清理**：精确恢复原有 1 条屏蔽规则与正式仓库路径 `/storage/emulated/0/Documents/obsidian库/.obsidian库`（含 Obsidian 配置同步）并二次进设置确认；正式今日日记 `2026-12-11.md` 字符数（`392`）、字节数（`467`）及 SHA-256 前后完全一致；手机端临时测试目录已删净。

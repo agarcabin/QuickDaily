@@ -29,11 +29,84 @@ internal data class DisplayRange(
     val end: Int,
 )
 
+internal data class SourceDisplaySegment(
+    val rawStart: Int,
+    val rawEnd: Int,
+    val displayStart: Int,
+    val displayEnd: Int,
+)
+
+internal data class SourceDisplayMap(
+    val segments: List<SourceDisplaySegment>,
+) {
+    fun mapRawRange(rawStart: Int, rawEnd: Int): List<DisplayRange> {
+        if (rawStart >= rawEnd || segments.isEmpty()) return emptyList()
+        val result = mutableListOf<DisplayRange>()
+        for (segment in segments) {
+            val overlapStart = maxOf(rawStart, segment.rawStart)
+            val overlapEnd = minOf(rawEnd, segment.rawEnd)
+            if (overlapStart >= overlapEnd) continue
+            val rawLength = segment.rawEnd - segment.rawStart
+            val displayLength = segment.displayEnd - segment.displayStart
+            if (displayLength <= 0) continue
+            if (rawLength == displayLength) {
+                val mappedStart = segment.displayStart + (overlapStart - segment.rawStart)
+                val mappedEnd = segment.displayStart + (overlapEnd - segment.rawStart)
+                if (mappedStart < mappedEnd) {
+                    result += DisplayRange(mappedStart, mappedEnd)
+                }
+            } else if (overlapStart <= segment.rawStart && overlapEnd >= segment.rawEnd) {
+                result += DisplayRange(segment.displayStart, segment.displayEnd)
+            }
+        }
+        return result
+    }
+
+    fun shiftedDisplay(offset: Int): SourceDisplayMap =
+        if (offset == 0) {
+            this
+        } else {
+            SourceDisplayMap(
+                segments.map { segment ->
+                    segment.copy(
+                        displayStart = segment.displayStart + offset,
+                        displayEnd = segment.displayEnd + offset,
+                    )
+                },
+            )
+        }
+
+    companion object {
+        fun literal(rawOffset: Int, displayOffset: Int, length: Int): SourceDisplayMap =
+            if (length <= 0) {
+                SourceDisplayMap(emptyList())
+            } else {
+                SourceDisplayMap(
+                    listOf(
+                        SourceDisplaySegment(
+                            rawStart = rawOffset,
+                            rawEnd = rawOffset + length,
+                            displayStart = displayOffset,
+                            displayEnd = displayOffset + length,
+                        ),
+                    ),
+                )
+            }
+    }
+}
+
+internal data class MappedDisplayText(
+    val display: DisplayText,
+    val sourceMap: SourceDisplayMap,
+)
+
 /** A display item in a matching flow. Newlines between items are synthetic and never owned. */
 internal data class HiddenFlowItem(
     val display: DisplayText,
     /** The source line before Markdown parsing, when this item came from a document. */
     val sourceText: String? = null,
+    val sourceInlineOffset: Int = 0,
+    val sourceMap: SourceDisplayMap? = null,
     val joinsPrevious: Boolean = true,
     val barrierBefore: Boolean = false,
     val barrierAfter: Boolean = false,
@@ -139,6 +212,8 @@ internal data class WikilinkDisplayToken(
     val endExclusive: Int,
     val displayText: String,
     val valid: Boolean,
+    val aliasRawStart: Int = -1,
+    val aliasRawEnd: Int = -1,
 )
 
 internal object WikilinkDisplayPolicy {
@@ -154,24 +229,47 @@ internal object WikilinkDisplayPolicy {
         val valid = page.isNotBlank() && (alias == null || alias.isNotBlank())
         val raw = text.substring(start, close + 2)
         val display = if (valid && alias != null) "[[$alias]]" else raw
+        val aliasRawStart = if (valid && alias != null) start + 2 + pipe + 1 else -1
+        val aliasRawEnd = if (valid && alias != null) close else -1
         return WikilinkDisplayToken(
             endExclusive = close + 2,
             displayText = display,
             valid = valid,
+            aliasRawStart = aliasRawStart,
+            aliasRawEnd = aliasRawEnd,
         )
     }
 }
 
 internal object InlineDisplayPolicy {
-    fun render(raw: String, surface: InlineSurface): DisplayText {
-        val builder = DisplayTextBuilder()
-        appendRange(raw, surface, builder)
-        return builder.build()
+    fun render(raw: String, surface: InlineSurface): DisplayText =
+        renderMapped(raw, surface).display
+
+    fun renderMapped(
+        raw: String,
+        surface: InlineSurface,
+        rawOffset: Int = 0,
+        displayOffset: Int = 0,
+    ): MappedDisplayText {
+        val builder = DisplayTextBuilder(displayOffset)
+        appendRange(raw, surface, rawOffset, builder)
+        return builder.buildMapped()
+    }
+
+    fun findInlineSourceOffset(sourceText: String?, inlineText: String): Int {
+        if (sourceText.isNullOrEmpty() || inlineText.isEmpty()) return 0
+        val trimmedSource = sourceText.trimEnd(' ', '\t')
+        if (trimmedSource.endsWith(inlineText)) {
+            return trimmedSource.length - inlineText.length
+        }
+        val index = sourceText.indexOf(inlineText)
+        return if (index >= 0) index else 0
     }
 
     private fun appendRange(
         raw: String,
         surface: InlineSurface,
+        baseRawOffset: Int,
         output: DisplayTextBuilder,
     ) {
         var index = 0
@@ -180,52 +278,106 @@ internal object InlineDisplayPolicy {
                 surface == InlineSurface.WIDGET && raw[index] == '`' -> {
                     val end = raw.indexOf('`', index + 1)
                     if (end > index + 1) {
-                        output.append(raw.substring(index + 1, end), DisplayStyleKind.CODE)
+                        output.append(
+                            raw.substring(index + 1, end),
+                            DisplayStyleKind.CODE,
+                            rawStart = baseRawOffset + index + 1,
+                            rawEnd = baseRawOffset + end,
+                        )
                         index = end + 1
                     } else {
-                        output.append(raw[index].toString())
+                        output.append(
+                            raw[index].toString(),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + index + 1,
+                        )
                         index++
                     }
                 }
                 raw.startsWith("![[", index) -> {
                     val end = raw.indexOf("]]", index + 3)
                     if (end >= 0) {
-                        output.append(raw.substring(index, end + 2))
+                        output.append(
+                            raw.substring(index, end + 2),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + end + 2,
+                        )
                         index = end + 2
                     } else {
-                        output.append(raw[index].toString())
+                        output.append(
+                            raw[index].toString(),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + index + 1,
+                        )
                         index++
                     }
                 }
                 raw.startsWith("[[", index) -> {
                     val token = WikilinkDisplayPolicy.tokenAt(raw, index)
                     if (token != null) {
-                        output.append(
-                            token.displayText,
-                            if (token.valid) DisplayStyleKind.WIKILINK else null,
-                        )
+                        if (token.aliasRawStart >= 0 && token.aliasRawEnd >= token.aliasRawStart) {
+                            val tokenStyleStart = output.length
+                            output.append(
+                                "[[",
+                                rawStart = baseRawOffset + index,
+                                rawEnd = baseRawOffset + index + 2,
+                            )
+                            output.append(
+                                raw.substring(token.aliasRawStart, token.aliasRawEnd),
+                                rawStart = baseRawOffset + token.aliasRawStart,
+                                rawEnd = baseRawOffset + token.aliasRawEnd,
+                            )
+                            output.append(
+                                "]]",
+                                rawStart = baseRawOffset + token.endExclusive - 2,
+                                rawEnd = baseRawOffset + token.endExclusive,
+                            )
+                            if (token.valid) {
+                                output.addStyle(tokenStyleStart, output.length, DisplayStyleKind.WIKILINK)
+                            }
+                        } else {
+                            output.append(
+                                token.displayText,
+                                if (token.valid) DisplayStyleKind.WIKILINK else null,
+                                rawStart = baseRawOffset + index,
+                                rawEnd = baseRawOffset + token.endExclusive,
+                            )
+                        }
                         index = token.endExclusive
                     } else {
-                        output.append(raw[index].toString())
+                        output.append(
+                            raw[index].toString(),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + index + 1,
+                        )
                         index++
                     }
                 }
                 raw.startsWith("**", index) -> {
-                    index = appendDelimited(raw, index, "**", surface, DisplayStyleKind.BOLD, output)
+                    index = appendDelimited(raw, index, "**", surface, DisplayStyleKind.BOLD, baseRawOffset, output)
                 }
                 surface == InlineSurface.WIDGET && raw.startsWith("__", index) -> {
-                    index = appendDelimited(raw, index, "__", surface, DisplayStyleKind.BOLD, output)
+                    index = appendDelimited(raw, index, "__", surface, DisplayStyleKind.BOLD, baseRawOffset, output)
                 }
                 raw.startsWith("~~", index) -> {
-                    index = appendDelimited(raw, index, "~~", surface, DisplayStyleKind.STRIKETHROUGH, output)
+                    index = appendDelimited(raw, index, "~~", surface, DisplayStyleKind.STRIKETHROUGH, baseRawOffset, output)
                 }
                 raw[index] == '[' -> {
                     val link = ordinaryLinkAt(raw, index)
                     if (link != null) {
-                        output.append(link.label, DisplayStyleKind.LINK)
+                        output.append(
+                            link.label,
+                            DisplayStyleKind.LINK,
+                            rawStart = baseRawOffset + index + 1,
+                            rawEnd = baseRawOffset + index + 1 + link.label.length,
+                        )
                         index = link.endExclusive
                     } else {
-                        output.append(raw[index].toString())
+                        output.append(
+                            raw[index].toString(),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + index + 1,
+                        )
                         index++
                     }
                 }
@@ -233,16 +385,30 @@ internal object InlineDisplayPolicy {
                     val marker = raw[index].toString()
                     val end = raw.indexOf(marker, index + 1)
                     if (end > index + 1) {
-                        val inner = render(raw.substring(index + 1, end), surface)
-                        output.append(inner, DisplayStyleKind.ITALIC)
+                        val styleStart = output.length
+                        appendRange(
+                            raw.substring(index + 1, end),
+                            surface,
+                            baseRawOffset + index + 1,
+                            output,
+                        )
+                        output.addStyle(styleStart, output.length, DisplayStyleKind.ITALIC)
                         index = end + 1
                     } else {
-                        output.append(raw[index].toString())
+                        output.append(
+                            raw[index].toString(),
+                            rawStart = baseRawOffset + index,
+                            rawEnd = baseRawOffset + index + 1,
+                        )
                         index++
                     }
                 }
                 else -> {
-                    output.append(raw[index].toString())
+                    output.append(
+                        raw[index].toString(),
+                        rawStart = baseRawOffset + index,
+                        rawEnd = baseRawOffset + index + 1,
+                    )
                     index++
                 }
             }
@@ -255,15 +421,26 @@ internal object InlineDisplayPolicy {
         marker: String,
         surface: InlineSurface,
         style: DisplayStyleKind,
+        baseRawOffset: Int,
         output: DisplayTextBuilder,
     ): Int {
         val end = raw.indexOf(marker, start + marker.length)
         if (end > start + marker.length) {
-            val inner = render(raw.substring(start + marker.length, end), surface)
-            output.append(inner, style)
+            val styleStart = output.length
+            appendRange(
+                raw.substring(start + marker.length, end),
+                surface,
+                baseRawOffset + start + marker.length,
+                output,
+            )
+            output.addStyle(styleStart, output.length, style)
             return end + marker.length
         }
-        output.append(raw[start].toString())
+        output.append(
+            raw[start].toString(),
+            rawStart = baseRawOffset + start,
+            rawEnd = baseRawOffset + start + 1,
+        )
         return start + 1
     }
 
@@ -284,30 +461,55 @@ internal object InlineDisplayPolicy {
     }
 }
 
-private class DisplayTextBuilder {
+private class DisplayTextBuilder(
+    private val displayOffset: Int = 0,
+) {
     private val text = StringBuilder()
     private val styles = mutableListOf<DisplayStyleRange>()
+    private val segments = mutableListOf<SourceDisplaySegment>()
 
-    fun append(value: String, style: DisplayStyleKind? = null) {
+    val length: Int
+        get() = text.length
+
+    fun append(
+        value: String,
+        style: DisplayStyleKind? = null,
+        rawStart: Int = -1,
+        rawEnd: Int = -1,
+    ) {
         val start = text.length
         text.append(value)
         if (style != null && value.isNotEmpty()) {
             styles += DisplayStyleRange(start, text.length, style)
         }
+        if (rawStart >= 0 && rawEnd > rawStart && value.isNotEmpty()) {
+            val mappedStart = displayOffset + start
+            val mappedEnd = displayOffset + text.length
+            val prev = segments.lastOrNull()
+            if (
+                prev != null &&
+                prev.rawEnd == rawStart &&
+                prev.displayEnd == mappedStart &&
+                (prev.rawEnd - prev.rawStart == prev.displayEnd - prev.displayStart) &&
+                (rawEnd - rawStart == mappedEnd - mappedStart)
+            ) {
+                segments[segments.lastIndex] = prev.copy(rawEnd = rawEnd, displayEnd = mappedEnd)
+            } else {
+                segments += SourceDisplaySegment(rawStart, rawEnd, mappedStart, mappedEnd)
+            }
+        }
     }
 
-    fun append(value: DisplayText, extraStyle: DisplayStyleKind? = null) {
-        val start = text.length
-        text.append(value.text)
-        value.styles.forEach { range ->
-            styles += range.copy(start = range.start + start, end = range.end + start)
-        }
-        if (extraStyle != null && value.text.isNotEmpty()) {
-            styles += DisplayStyleRange(start, text.length, extraStyle)
+    fun addStyle(start: Int, end: Int, style: DisplayStyleKind) {
+        if (end > start) {
+            styles += DisplayStyleRange(start, end, style)
         }
     }
 
-    fun build(): DisplayText = DisplayText(text.toString(), styles.toList())
+    fun buildMapped(): MappedDisplayText = MappedDisplayText(
+        display = DisplayText(text.toString(), styles.toList()),
+        sourceMap = SourceDisplayMap(segments.toList()),
+    )
 }
 
 internal data class HiddenApplyResult(
@@ -473,26 +675,62 @@ internal object HiddenTextPolicy {
                 while (start <= rawVirtual.length - candidate.length) {
                     val match = rawVirtual.indexOf(candidate, start)
                     if (match < 0) break
-                    val affectedItems = mutableSetOf<Int>()
+                    val matchedByItem = mutableMapOf<Int, IntRange>()
                     var minItem = Int.MAX_VALUE
                     var maxItem = Int.MIN_VALUE
                     for (position in match until match + candidate.length) {
                         rawOwners.getOrNull(position)?.let { owner ->
-                            affectedItems += owner.itemIndex
+                            val existing = matchedByItem[owner.itemIndex]
+                            matchedByItem[owner.itemIndex] = if (existing == null) {
+                                owner.offset..owner.offset
+                            } else {
+                                minOf(existing.first, owner.offset)..maxOf(existing.last, owner.offset)
+                            }
                             if (owner.itemIndex < minItem) minItem = owner.itemIndex
                             if (owner.itemIndex > maxItem) maxItem = owner.itemIndex
                         }
                     }
-                    affectedItems.forEach { itemIndex ->
-                        val item = group.firstOrNull { it.first == itemIndex }?.second
-                        val displayLength = item?.display?.text?.length ?: 0
-                        if (displayLength > 0) {
-                            rangesByItem[itemIndex] += DisplayRange(0, displayLength)
-                        } else if (item != null) {
+                    matchedByItem.forEach { (itemIndex, covered) ->
+                        val item = group.firstOrNull { it.first == itemIndex }?.second ?: return@forEach
+                        val raw = item.sourceText ?: return@forEach
+                        val displayLength = item.display.text.length
+                        val rawStartTrim = if (raw.startsWith("\uFEFF")) 1 else 0
+                        val rawTrimEnd = raw.trimEnd(' ', '\t').length
+                        val coveredStart = covered.first
+                        val coveredEnd = covered.last + 1
+
+                        if (rawTrimEnd <= rawStartTrim) {
                             hiddenEmptyItems[itemIndex] = true
+                            return@forEach
+                        }
+
+                        val contentStart = maxOf(rawStartTrim, item.sourceInlineOffset.coerceIn(0, raw.length))
+                        val leadingUncoveredIsBlank = coveredStart <= contentStart ||
+                            raw.substring(contentStart, coveredStart).all { it == ' ' || it == '\t' }
+                        val coversWholeLine = leadingUncoveredIsBlank && coveredEnd >= rawTrimEnd
+
+                        if (coversWholeLine) {
+                            if (displayLength > 0) {
+                                rangesByItem[itemIndex] += DisplayRange(0, displayLength)
+                            } else {
+                                hiddenEmptyItems[itemIndex] = true
+                            }
+                        } else if (displayLength > 0) {
+                            val mapped = item.sourceMap?.mapRawRange(coveredStart, coveredEnd)
+                                ?: if (raw == item.display.text) {
+                                    listOf(
+                                        DisplayRange(
+                                            coveredStart.coerceIn(0, displayLength),
+                                            coveredEnd.coerceIn(0, displayLength),
+                                        ),
+                                    )
+                                } else {
+                                    emptyList()
+                                }
+                            rangesByItem[itemIndex] += mapped.filter { it.start < it.end }
                         }
                     }
-                    if (minItem <= maxItem) {
+                    if (minItem < maxItem) {
                         markEmptyItemsBetween(group, minItem, maxItem)
                     }
                     start = match + 1

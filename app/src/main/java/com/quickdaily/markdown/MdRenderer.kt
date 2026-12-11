@@ -32,6 +32,8 @@ import com.quickdaily.HiddenFlowItem
 import com.quickdaily.HiddenTextPolicy
 import com.quickdaily.InlineDisplayPolicy
 import com.quickdaily.InlineSurface
+import com.quickdaily.MappedDisplayText
+import com.quickdaily.SourceDisplayMap
 import com.quickdaily.SourceDocument
 import com.quickdaily.TaskActionRef
 import com.quickdaily.util.SafVirtualPath
@@ -222,21 +224,26 @@ internal fun prepareMdLines(
 ): List<PreparedMdLine> {
     val lines = parseLines(text)
     val sourceLines = SourceDocument.splitLines(text)
-    val displays = lines.map { line ->
+    val mappedDisplays = lines.mapIndexed { index, line ->
+        val rawLine = sourceLines.getOrNull(index)?.rawLine
         when (line) {
-            MdLine.Blank -> DisplayText("")
-            is MdLine.Image -> DisplayText(line.alt.ifEmpty { "[图片: ${line.path}]" })
-            is MdLine.Heading -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
-            is MdLine.Task -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
-            is MdLine.Bullet -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
-            is MdLine.Ordered -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
-            is MdLine.Plain -> InlineDisplayPolicy.render(line.text, InlineSurface.EDITOR)
+            MdLine.Blank -> Triple(DisplayText(""), 0, null as SourceDisplayMap?)
+            is MdLine.Image -> Triple(DisplayText(line.alt.ifEmpty { "[图片: ${line.path}]" }), 0, null)
+            is MdLine.Heading -> mappedMdInline(rawLine, line.text)
+            is MdLine.Task -> mappedMdInline(rawLine, line.text)
+            is MdLine.Bullet -> mappedMdInline(rawLine, line.text)
+            is MdLine.Ordered -> mappedMdInline(rawLine, line.text)
+            is MdLine.Plain -> mappedMdInline(rawLine, line.text)
         }
     }
+    val displays = mappedDisplays.map { it.first }
     val flow = lines.mapIndexed { index, line ->
+        val (display, inlineOffset, sourceMap) = mappedDisplays[index]
         HiddenFlowItem(
-            display = displays[index],
+            display = display,
             sourceText = sourceLines.getOrNull(index)?.rawLine,
+            sourceInlineOffset = inlineOffset,
+            sourceMap = sourceMap,
             barrierBefore = line is MdLine.Image,
             barrierAfter = line is MdLine.Image,
         )
@@ -249,6 +256,20 @@ internal fun prepareMdLines(
             applied.hiddenEmptyItems[index]
         PreparedMdLine(lines[index], displays[index], hiddenRanges, collapsed[index], fullyHidden)
     }
+}
+
+private fun mappedMdInline(
+    rawLine: String?,
+    inlineText: String,
+): Triple<DisplayText, Int, SourceDisplayMap> {
+    val offset = InlineDisplayPolicy.findInlineSourceOffset(rawLine, inlineText)
+    val mapped: MappedDisplayText = InlineDisplayPolicy.renderMapped(
+        raw = inlineText,
+        surface = InlineSurface.EDITOR,
+        rawOffset = offset,
+        displayOffset = 0,
+    )
+    return Triple(mapped.display, offset, mapped.sourceMap)
 }
 
 // ── Inline Parser ────────────────────────────────────────
