@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -194,14 +195,12 @@ internal enum class SettingsTab(@androidx.annotation.StringRes val titleRes: Int
 
 // localization-legacy-begin: version logs are deferred from phase one.
 private const val CHANGELOG_2_0_3 = """2.0.3:
-• 修复 主编辑器撤销或重做后未标记修改导致改动丢失的问题
-• 修复 SAF 兼容模式目录进入设置页直接返回后被覆盖为本地路径的问题
-• 修复 SAF 授权失效或存储异常时的闪退，并将分享与冲突副本保存移至后台线程
-• 修复 批量选图/分享同秒重名失败、含 #|[]^ 文件名双链报错及悬浮窗自定义页面插图路径异常
-• 修复 应用内预览有序列表显示为圆点、连续多图并发加载超时丢图及大图解码内存占用过高的问题
-• 修复 隐藏目录（"." 开头）仓库双链/标签索引失效及 SAF 读取配置目录受阻的问题
-• 修复 Obsidian 附件目录（含 "./附件" 等子目录）同步滞后、BOM 解析失败及设置展示异常
-• 修复 全屏速录标题显示异常、双链索引取消误报以及桌面小部件空态点击刷新与配置一致性问题"""
+• 修复 主编辑器撤销或重做后改动未保存的问题，优化分享与保存流畅度
+• 修复 连续选图或分享多图时重名失败、特殊文件名链接异常，以及预览多图加载不全的问题
+• 修复 Obsidian 附件目录（含相对路径子文件夹）同步不及时和部分隐藏目录读取异常的问题
+• 修复 兼容存储模式目录进设置返回后被改回，以及全屏速录标题和自定义页面插图路径异常的问题
+• 修复 应用内预览数字列表显示异常，并优化桌面小部件空白页点击刷新体验
+• 修复 屏蔽指定文本在列表、任务、图片或换行空格场景下偶发失效，以及添加多条时弹窗按钮被遮挡的问题"""
 
 private const val CHANGELOG_2_0_2 = """2.0.2:
 • 调整 附件链接格式 跟随 obsidian 设置
@@ -249,6 +248,28 @@ private const val DEFAULT_ANCHOR_TEXT = "## 今日速记" // localization-legacy
 private data class HiddenTextDraftRow(
     val id: Long,
     val text: String,
+)
+
+private val HiddenTextDraftListSaver = listSaver<List<HiddenTextDraftRow>, Any>(
+    save = { rows ->
+        buildList(rows.size * 2) {
+            rows.forEach { row ->
+                add(row.id)
+                add(row.text)
+            }
+        }
+    },
+    restore = { flat ->
+        buildList(flat.size / 2) {
+            var index = 0
+            while (index + 1 < flat.size) {
+                val id = (flat[index] as? Number)?.toLong() ?: index.toLong()
+                val text = flat[index + 1] as? String ?: ""
+                add(HiddenTextDraftRow(id, text))
+                index += 2
+            }
+        }
+    },
 )
 
 private const val CHANGELOG_1_9 = """1.9:
@@ -1922,98 +1943,145 @@ private fun HiddenTextDialog(
     onDismiss: () -> Unit,
     onSave: () -> Unit,
 ) {
+    val listScrollState = rememberScrollState()
+    var previousRowCount by remember { mutableIntStateOf(rows.size) }
+    LaunchedEffect(rows.size) {
+        if (rows.size > previousRowCount) {
+            withFrameNanos { }
+            listScrollState.animateScrollTo(listScrollState.maxValue)
+        }
+        previousRowCount = rows.size
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .widthIn(max = 560.dp)
-                .heightIn(max = 520.dp)
-                .imePadding(),
-            shape = MaterialTheme.shapes.extraLarge,
-            tonalElevation = 6.dp,
+                .imePadding()
+                .padding(vertical = 16.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            val maxDialogHeight = maxHeight.coerceAtMost(640.dp)
+            val compactLayout = maxDialogHeight < 320.dp
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxDialogHeight),
+                shape = MaterialTheme.shapes.extraLarge,
+                tonalElevation = 6.dp,
             ) {
-                Text(stringResource(R.string.qd_settings_hidden_dialog), style = MaterialTheme.typography.titleLarge)
-                Text(
-                    stringResource(R.string.qd_settings_hidden_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 64.dp, max = 300.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    rows.forEachIndexed { index, row ->
-                        key(row.id) {
-                            val deleteLabel = stringResource(R.string.qd_settings_delete_hidden_item, index + 1)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.Top,
-                            ) {
-                                OutlinedTextField(
-                                    value = row.text,
-                                    onValueChange = { value ->
-                                        onRowsChange(
-                                            rows.map { current ->
-                                                if (current.id == row.id) current.copy(text = value) else current
-                                            },
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.qd_settings_hidden_item, index + 1)) },
-                                    modifier = Modifier.weight(1f),
-                                    minLines = 3,
-                                    maxLines = 6,
-                                )
-                                IconButton(
-                                    onClick = { onDelete(row.id) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .semantics {
-                                            contentDescription = deleteLabel
-                                        },
-                                ) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = null,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (rows.isEmpty()) {
+                    if (!compactLayout) {
                         Text(
-                            stringResource(R.string.qd_settings_no_hidden_items),
+                            stringResource(R.string.qd_settings_hidden_dialog),
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(listScrollState),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (compactLayout) {
+                            Text(
+                                stringResource(R.string.qd_settings_hidden_dialog),
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                        }
+                        Text(
+                            stringResource(R.string.qd_settings_hidden_help),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        rows.forEachIndexed { index, row ->
+                            key(row.id) {
+                                val deleteLabel = stringResource(R.string.qd_settings_delete_hidden_item, index + 1)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    OutlinedTextField(
+                                        value = row.text,
+                                        onValueChange = { value ->
+                                            onRowsChange(
+                                                rows.map { current ->
+                                                    if (current.id == row.id) current.copy(text = value) else current
+                                                },
+                                            )
+                                        },
+                                        label = { Text(stringResource(R.string.qd_settings_hidden_item, index + 1)) },
+                                        modifier = Modifier.weight(1f),
+                                        minLines = 2,
+                                        maxLines = 5,
+                                    )
+                                    IconButton(
+                                        onClick = { onDelete(row.id) },
+                                        modifier = Modifier
+                                            .padding(top = 8.dp)
+                                            .size(48.dp)
+                                            .semantics {
+                                                contentDescription = deleteLabel
+                                            },
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = null,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (rows.isEmpty()) {
+                            Text(
+                                stringResource(R.string.qd_settings_no_hidden_items),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (compactLayout) {
+                            OutlinedButton(
+                                onClick = onAdd,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.qd_settings_add_one))
+                            }
+                        }
                     }
-                }
-                OutlinedButton(
-                    onClick = onAdd,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.qd_settings_add_one))
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.qd_common_cancel)) }
-                    Button(onClick = onSave) { Text(stringResource(R.string.qd_common_save)) }
+                    if (!compactLayout) {
+                        OutlinedButton(
+                            onClick = onAdd,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.qd_settings_add_one))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        TextButton(onClick = onDismiss) { Text(stringResource(R.string.qd_common_cancel)) }
+                        Button(onClick = onSave) { Text(stringResource(R.string.qd_common_save)) }
+                    }
                 }
             }
         }
@@ -2238,8 +2306,10 @@ private fun StructuredEditorSettingsTab(
     var anchorDialogOpen by rememberSaveable { mutableStateOf(false) }
     var anchorDraft by rememberSaveable { mutableStateOf(anchorText) }
     var hiddenDialogOpen by rememberSaveable { mutableStateOf(false) }
-    var hiddenDraft by remember { mutableStateOf<List<HiddenTextDraftRow>>(emptyList()) }
-    var nextHiddenRowId by remember { mutableLongStateOf(0L) }
+    var hiddenDraft by rememberSaveable(stateSaver = HiddenTextDraftListSaver) {
+        mutableStateOf<List<HiddenTextDraftRow>>(emptyList())
+    }
+    var nextHiddenRowId by rememberSaveable { mutableLongStateOf(0L) }
     var timestampPreviewFocusNonce by rememberSaveable { mutableIntStateOf(0) }
 
     fun openHiddenDialog() {

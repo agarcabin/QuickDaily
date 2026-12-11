@@ -310,102 +310,218 @@ private class DisplayTextBuilder {
     fun build(): DisplayText = DisplayText(text.toString(), styles.toList())
 }
 
+internal data class HiddenApplyResult(
+    val rangesByItem: List<List<DisplayRange>>,
+    val hiddenEmptyItems: List<Boolean>,
+)
+
 internal object HiddenTextPolicy {
     fun normalizeRules(values: List<String>): List<String> = values
-        .map(ContentUtil::canonicalizeLineEndings)
+        .map { ContentUtil.canonicalizeLineEndings(it).removePrefix("\uFEFF") }
         .filter(String::isNotBlank)
 
     fun ranges(text: String, rules: List<String>): List<DisplayRange> {
+        val normalizedRules = normalizeRules(rules)
+        if (normalizedRules.isEmpty() || text.isEmpty()) return emptyList()
+        val canonical = StringBuilder(text.length)
+        val startOffsets = IntArray(text.length)
+        val endOffsets = IntArray(text.length)
+        var canonicalLength = 0
+        var index = 0
+        while (index < text.length) {
+            if (text[index] == '\r') {
+                val sepLen = if (index + 1 < text.length && text[index + 1] == '\n') 2 else 1
+                canonical.append('\n')
+                startOffsets[canonicalLength] = index
+                endOffsets[canonicalLength] = index + sepLen
+                canonicalLength++
+                index += sepLen
+            } else {
+                canonical.append(text[index])
+                startOffsets[canonicalLength] = index
+                endOffsets[canonicalLength] = index + 1
+                canonicalLength++
+                index++
+            }
+        }
+        val canonicalText = canonical.toString()
         val result = mutableListOf<DisplayRange>()
-        normalizeRules(rules).forEach { rule ->
-            var start = 0
-            while (start <= text.length - rule.length) {
-                val match = text.indexOf(rule, start)
-                if (match < 0) break
-                result += DisplayRange(match, match + rule.length)
-                start = match + 1
+        normalizedRules.forEach { rule ->
+            ruleVariants(rule).forEach { candidate ->
+                var start = 0
+                while (start <= canonicalText.length - candidate.length) {
+                    val match = canonicalText.indexOf(candidate, start)
+                    if (match < 0) break
+                    val matchEnd = match + candidate.length - 1
+                    result += DisplayRange(startOffsets[match], endOffsets[matchEnd])
+                    start = match + 1
+                }
             }
         }
         return mergeRanges(result)
     }
 
-    fun apply(flow: List<HiddenFlowItem>, rules: List<String>): List<List<DisplayRange>> {
+    fun apply(flow: List<HiddenFlowItem>, rules: List<String>): List<List<DisplayRange>> =
+        applyDetailed(flow, rules).rangesByItem
+
+    fun applyDetailed(flow: List<HiddenFlowItem>, rules: List<String>): HiddenApplyResult {
         val normalizedRules = normalizeRules(rules)
-        if (normalizedRules.isEmpty()) return List(flow.size) { emptyList() }
+        if (normalizedRules.isEmpty()) {
+            return HiddenApplyResult(
+                rangesByItem = List(flow.size) { emptyList() },
+                hiddenEmptyItems = List(flow.size) { false },
+            )
+        }
         val rangesByItem = List(flow.size) { mutableListOf<DisplayRange>() }
+        val hiddenEmptyItems = BooleanArray(flow.size)
         val group = mutableListOf<Pair<Int, HiddenFlowItem>>()
 
-        fun flush() {
-            if (group.isEmpty()) return
-            val virtual = StringBuilder()
+        fun markEmptyItemsBetween(
+            groupItems: List<Pair<Int, HiddenFlowItem>>,
+            minItemIndex: Int,
+            maxItemIndex: Int,
+        ) {
+            if (minItemIndex >= maxItemIndex) return
+            groupItems.forEach { (itemIndex, item) ->
+                if (itemIndex in (minItemIndex + 1) until maxItemIndex && item.display.text.isEmpty()) {
+                    hiddenEmptyItems[itemIndex] = true
+                }
+            }
+        }
+
+        fun buildVirtual(
+            trimEndPerLine: Boolean,
+            sourceSelector: (HiddenFlowItem) -> String?,
+        ): Pair<String, List<Owner?>> {
+            val builder = StringBuilder()
             val owners = mutableListOf<Owner?>()
             group.forEachIndexed { position, (itemIndex, item) ->
                 if (position > 0 && item.joinsPrevious) {
-                    virtual.append('\n')
+                    builder.append('\n')
                     owners += null
                 }
-                item.display.text.forEachIndexed { offset, character ->
-                    virtual.append(character)
+                val rawValue = sourceSelector(item) ?: return@forEachIndexed
+                val startOffset = if (position == 0 && rawValue.startsWith("\uFEFF")) 1 else 0
+                var endOffset = rawValue.length
+                if (trimEndPerLine) {
+                    while (endOffset > startOffset && (rawValue[endOffset - 1] == ' ' || rawValue[endOffset - 1] == '\t')) {
+                        endOffset--
+                    }
+                }
+                for (offset in startOffset until endOffset) {
+                    builder.append(rawValue[offset])
                     owners += Owner(itemIndex, offset)
                 }
             }
-            normalizedRules.forEach { rule ->
+            return builder.toString() to owners
+        }
+
+        fun matchDisplayVirtual(
+            virtual: String,
+            owners: List<Owner?>,
+            candidates: List<String>,
+            expandTrailingWhitespace: Boolean,
+        ) {
+            candidates.forEach { candidate ->
+                if (candidate.isEmpty()) return@forEach
                 var start = 0
-                while (start <= virtual.length - rule.length) {
-                    val match = virtual.indexOf(rule, start)
+                while (start <= virtual.length - candidate.length) {
+                    val match = virtual.indexOf(candidate, start)
                     if (match < 0) break
-                    for (position in match until match + rule.length) {
+                    var minItem = Int.MAX_VALUE
+                    var maxItem = Int.MIN_VALUE
+                    val matchedByItem = mutableMapOf<Int, IntRange>()
+                    for (position in match until match + candidate.length) {
                         owners.getOrNull(position)?.let { owner ->
                             rangesByItem[owner.itemIndex] += DisplayRange(owner.offset, owner.offset + 1)
+                            if (owner.itemIndex < minItem) minItem = owner.itemIndex
+                            if (owner.itemIndex > maxItem) maxItem = owner.itemIndex
+                            val existing = matchedByItem[owner.itemIndex]
+                            matchedByItem[owner.itemIndex] = if (existing == null) {
+                                owner.offset..owner.offset
+                            } else {
+                                minOf(existing.first, owner.offset)..maxOf(existing.last, owner.offset)
+                            }
                         }
+                    }
+                    if (expandTrailingWhitespace) {
+                        matchedByItem.forEach { (itemIndex, covered) ->
+                            val text = group.firstOrNull { it.first == itemIndex }?.second?.display?.text ?: return@forEach
+                            val trimmedLen = text.trimEnd(' ', '\t').length
+                            val startTrim = if (text.startsWith("\uFEFF")) 1 else 0
+                            if (covered.first <= startTrim && covered.last + 1 >= trimmedLen && text.length > trimmedLen) {
+                                rangesByItem[itemIndex] += DisplayRange(0, text.length)
+                            }
+                        }
+                    }
+                    if (minItem <= maxItem) {
+                        markEmptyItemsBetween(group, minItem, maxItem)
                     }
                     start = match + 1
                 }
             }
+        }
+
+        fun matchRawVirtual(
+            rawVirtual: String,
+            rawOwners: List<Owner?>,
+            candidates: List<String>,
+        ) {
+            candidates.forEach { candidate ->
+                if (candidate.isEmpty()) return@forEach
+                var start = 0
+                while (start <= rawVirtual.length - candidate.length) {
+                    val match = rawVirtual.indexOf(candidate, start)
+                    if (match < 0) break
+                    val affectedItems = mutableSetOf<Int>()
+                    var minItem = Int.MAX_VALUE
+                    var maxItem = Int.MIN_VALUE
+                    for (position in match until match + candidate.length) {
+                        rawOwners.getOrNull(position)?.let { owner ->
+                            affectedItems += owner.itemIndex
+                            if (owner.itemIndex < minItem) minItem = owner.itemIndex
+                            if (owner.itemIndex > maxItem) maxItem = owner.itemIndex
+                        }
+                    }
+                    affectedItems.forEach { itemIndex ->
+                        val item = group.firstOrNull { it.first == itemIndex }?.second
+                        val displayLength = item?.display?.text?.length ?: 0
+                        if (displayLength > 0) {
+                            rangesByItem[itemIndex] += DisplayRange(0, displayLength)
+                        } else if (item != null) {
+                            hiddenEmptyItems[itemIndex] = true
+                        }
+                    }
+                    if (minItem <= maxItem) {
+                        markEmptyItemsBetween(group, minItem, maxItem)
+                    }
+                    start = match + 1
+                }
+            }
+        }
+
+        fun flush() {
+            if (group.isEmpty()) return
+            val exactCandidates = normalizedRules.flatMap(::ruleVariants).distinct()
+            val trimmedEndCandidates = exactCandidates.map(::trimEndPerLine).filter(String::isNotBlank).distinct()
+
+            val (virtual, owners) = buildVirtual(trimEndPerLine = false) { it.display.text }
+            matchDisplayVirtual(virtual, owners, exactCandidates, expandTrailingWhitespace = false)
+
+            val (trimmedVirtual, trimmedOwners) = buildVirtual(trimEndPerLine = true) { it.display.text }
+            matchDisplayVirtual(trimmedVirtual, trimmedOwners, trimmedEndCandidates, expandTrailingWhitespace = true)
 
             // A rule is normally matched against the final visible text. When a user
             // pastes Markdown source into the setting, however, parsing may remove
             // syntax such as a heading marker or line indentation before display.
             // Match the original source as a fallback and hide the corresponding
             // display items without ever replacing the source text.
-            val rawVirtual = StringBuilder()
-            val rawOwners = mutableListOf<Owner?>()
-            group.forEachIndexed { position, (itemIndex, item) ->
-                if (position > 0 && item.joinsPrevious) {
-                    rawVirtual.append('\n')
-                    rawOwners += null
-                }
-                item.sourceText?.forEachIndexed { offset, character ->
-                    rawVirtual.append(character)
-                    rawOwners += Owner(itemIndex, offset)
-                }
-            }
-            normalizedRules.forEach { rule ->
-                var start = 0
-                while (start <= rawVirtual.length - rule.length) {
-                    val match = rawVirtual.indexOf(rule, start)
-                    if (match < 0) break
-                    val affectedItems = mutableSetOf<Int>()
-                    for (position in match until match + rule.length) {
-                        rawOwners.getOrNull(position)?.let { owner ->
-                            affectedItems += owner.itemIndex
-                        }
-                    }
-                    affectedItems.forEach { itemIndex ->
-                        val displayLength = group
-                            .firstOrNull { it.first == itemIndex }
-                            ?.second
-                            ?.display
-                            ?.text
-                            ?.length
-                            ?: 0
-                        if (displayLength > 0) {
-                            rangesByItem[itemIndex] += DisplayRange(0, displayLength)
-                        }
-                    }
-                    start = match + 1
-                }
-            }
+            val (rawVirtual, rawOwners) = buildVirtual(trimEndPerLine = false) { it.sourceText }
+            matchRawVirtual(rawVirtual, rawOwners, exactCandidates)
+
+            val (trimmedRawVirtual, trimmedRawOwners) = buildVirtual(trimEndPerLine = true) { it.sourceText }
+            matchRawVirtual(trimmedRawVirtual, trimmedRawOwners, trimmedEndCandidates)
+
             group.clear()
         }
 
@@ -420,7 +536,10 @@ internal object HiddenTextPolicy {
         }
         flush()
 
-        return rangesByItem.map { mergeRanges(it) }
+        return HiddenApplyResult(
+            rangesByItem = rangesByItem.map { mergeRanges(it) },
+            hiddenEmptyItems = hiddenEmptyItems.toList(),
+        )
     }
 
     /**
@@ -430,6 +549,7 @@ internal object HiddenTextPolicy {
     fun collapseExtraRows(
         flow: List<HiddenFlowItem>,
         rangesByItem: List<List<DisplayRange>>,
+        hiddenEmptyItems: List<Boolean> = emptyList(),
     ): List<Boolean> {
         var hiddenRun = false
         return flow.indices.map { index ->
@@ -439,19 +559,15 @@ internal object HiddenTextPolicy {
             ) {
                 hiddenRun = false
             }
-            val fullyHidden = isFullyHidden(item.display, rangesByItem.getOrNull(index).orEmpty())
+            val fullyHidden = isFullyHidden(item.display, rangesByItem.getOrNull(index).orEmpty()) ||
+                hiddenEmptyItems.getOrElse(index) { false }
             val collapse = fullyHidden && hiddenRun
             hiddenRun = fullyHidden && !item.barrierAfter
             collapse
         }
     }
 
-    private data class Owner(
-        val itemIndex: Int,
-        val offset: Int,
-    )
-
-    private fun isFullyHidden(display: DisplayText, ranges: List<DisplayRange>): Boolean {
+    fun isFullyHidden(display: DisplayText, ranges: List<DisplayRange>): Boolean {
         if (display.text.isEmpty()) return false
         var coveredUntil = 0
         ranges.sortedBy { it.start }.forEach { range ->
@@ -460,6 +576,118 @@ internal object HiddenTextPolicy {
         }
         return coveredUntil >= display.text.length
     }
+
+    /**
+     * Strips hidden character ranges from rendered display text while remapping
+     * inline style ranges cleanly. The original source document is never altered.
+     */
+    fun stripHiddenRanges(display: DisplayText, hiddenRanges: List<DisplayRange>): DisplayText {
+        val merged = mergeRanges(hiddenRanges)
+            .map { DisplayRange(it.start.coerceIn(0, display.text.length), it.end.coerceIn(0, display.text.length)) }
+            .filter { it.start < it.end }
+        if (merged.isEmpty() || display.text.isEmpty()) return display
+
+        val text = display.text
+        val visibleOffsetAt = buildVisibleOffsetMap(text.length, merged)
+        val out = StringBuilder(text.length)
+        var rangeIdx = 0
+        for (i in text.indices) {
+            while (rangeIdx < merged.size && i >= merged[rangeIdx].end) {
+                rangeIdx++
+            }
+            val insideHidden = rangeIdx < merged.size && i >= merged[rangeIdx].start && i < merged[rangeIdx].end
+            if (!insideHidden) {
+                out.append(text[i])
+            }
+        }
+        val remappedStyles = display.styles.mapNotNull { style ->
+            val clampedStart = style.start.coerceIn(0, text.length)
+            val clampedEnd = style.end.coerceIn(clampedStart, text.length)
+            val newStart = visibleOffsetAt[clampedStart]
+            val newEnd = visibleOffsetAt[clampedEnd]
+            if (newStart < newEnd) {
+                style.copy(start = newStart, end = newEnd)
+            } else {
+                null
+            }
+        }
+        return DisplayText(out.toString(), remappedStyles)
+    }
+
+    fun remapTagRanges(
+        tagRanges: List<TagHighlightRange>,
+        originalLength: Int,
+        hiddenRanges: List<DisplayRange>,
+    ): List<TagHighlightRange> {
+        if (tagRanges.isEmpty()) return emptyList()
+        val merged = mergeRanges(hiddenRanges)
+            .map { DisplayRange(it.start.coerceIn(0, originalLength), it.end.coerceIn(0, originalLength)) }
+            .filter { it.start < it.end }
+        if (merged.isEmpty()) return tagRanges
+        val visibleOffsetAt = buildVisibleOffsetMap(originalLength, merged)
+        return tagRanges.mapNotNull { range ->
+            val clampedStart = range.start.coerceIn(0, originalLength)
+            val clampedEnd = range.end.coerceIn(clampedStart, originalLength)
+            if (clampedStart >= originalLength) return@mapNotNull null
+            // Keep tag highlight only if the leading '#' survived and at least one tag char remains.
+            val hashSurvived = visibleOffsetAt[clampedStart + 1] > visibleOffsetAt[clampedStart]
+            val newStart = visibleOffsetAt[clampedStart]
+            val newEnd = visibleOffsetAt[clampedEnd]
+            if (hashSurvived && newEnd - newStart >= 2) {
+                TagHighlightRange(newStart, newEnd)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun buildVisibleOffsetMap(length: Int, mergedHidden: List<DisplayRange>): IntArray {
+        val map = IntArray(length + 1)
+        var outLen = 0
+        var rangeIdx = 0
+        for (i in 0 until length) {
+            map[i] = outLen
+            while (rangeIdx < mergedHidden.size && i >= mergedHidden[rangeIdx].end) {
+                rangeIdx++
+            }
+            val insideHidden = rangeIdx < mergedHidden.size &&
+                i >= mergedHidden[rangeIdx].start &&
+                i < mergedHidden[rangeIdx].end
+            if (!insideHidden) {
+                outLen++
+            }
+        }
+        map[length] = outLen
+        return map
+    }
+
+    private fun ruleVariants(rule: String): List<String> {
+        val trimmed = trimOuterEmptyLines(rule)
+        return if (trimmed.isNotBlank() && trimmed != rule) {
+            listOf(rule, trimmed)
+        } else {
+            listOf(rule)
+        }
+    }
+
+    private fun trimOuterEmptyLines(rule: String): String {
+        if (!rule.contains('\n')) return rule
+        val lines = rule.split('\n')
+        var first = 0
+        var last = lines.lastIndex
+        while (first <= last && lines[first].isBlank()) first++
+        while (last >= first && lines[last].isBlank()) last--
+        if (first > last) return rule
+        return lines.subList(first, last + 1).joinToString("\n")
+    }
+
+    private fun trimEndPerLine(rule: String): String =
+        rule.split('\n').joinToString("\n") { it.trimEnd(' ', '\t') }
+
+    private data class Owner(
+        val itemIndex: Int,
+        val offset: Int,
+    )
 
     private fun mergeRanges(ranges: List<DisplayRange>): List<DisplayRange> {
         if (ranges.isEmpty()) return emptyList()

@@ -21,7 +21,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.quickdaily.WidgetContentLoader
@@ -70,6 +69,10 @@ fun MdRenderer(
     Column(modifier = modifier.fillMaxWidth()) {
         lines.forEach { prepared ->
             if (prepared.collapseLine) return@forEach
+            if (prepared.fullyHidden) {
+                Spacer(Modifier.height(8.dp))
+                return@forEach
+            }
             val line = prepared.line
             when (line) {
                 is MdLine.Blank -> Spacer(Modifier.height(8.dp))
@@ -205,14 +208,15 @@ fun MdRenderer(
     }
 }
 
-private data class PreparedMdLine(
+internal data class PreparedMdLine(
     val line: MdLine,
     val display: DisplayText,
     val hiddenRanges: List<DisplayRange>,
     val collapseLine: Boolean,
+    val fullyHidden: Boolean = false,
 )
 
-private fun prepareMdLines(
+internal fun prepareMdLines(
     text: String,
     hiddenDisplayTexts: List<String>,
 ): List<PreparedMdLine> {
@@ -230,21 +234,29 @@ private fun prepareMdLines(
         }
     }
     val flow = lines.mapIndexed { index, line ->
-            HiddenFlowItem(
-                display = displays[index],
-                sourceText = sourceLines.getOrNull(index)?.rawLine,
-                barrierBefore = line is MdLine.Image,
-                barrierAfter = line is MdLine.Image,
-            )
-        }
-    val hidden = HiddenTextPolicy.apply(flow, hiddenDisplayTexts)
-    val collapsed = HiddenTextPolicy.collapseExtraRows(flow, hidden)
+        HiddenFlowItem(
+            display = displays[index],
+            sourceText = sourceLines.getOrNull(index)?.rawLine,
+            barrierBefore = line is MdLine.Image,
+            barrierAfter = line is MdLine.Image,
+        )
+    }
+    val applied = HiddenTextPolicy.applyDetailed(flow, hiddenDisplayTexts)
+    val collapsed = HiddenTextPolicy.collapseExtraRows(flow, applied.rangesByItem, applied.hiddenEmptyItems)
     return lines.indices.map { index ->
-        PreparedMdLine(lines[index], displays[index], hidden[index], collapsed[index])
+        val hiddenRanges = applied.rangesByItem[index]
+        val fullyHidden = HiddenTextPolicy.isFullyHidden(displays[index], hiddenRanges) ||
+            applied.hiddenEmptyItems[index]
+        PreparedMdLine(lines[index], displays[index], hiddenRanges, collapsed[index], fullyHidden)
     }
 }
 
 // ── Inline Parser ────────────────────────────────────────
+
+internal fun visibleDisplayForPreview(
+    display: DisplayText,
+    hiddenRanges: List<DisplayRange> = emptyList(),
+): DisplayText = HiddenTextPolicy.stripHiddenRanges(display, hiddenRanges)
 
 @Composable
 private fun buildAnnotated(
@@ -252,9 +264,15 @@ private fun buildAnnotated(
     hiddenRanges: List<DisplayRange> = emptyList(),
 ): AnnotatedString {
     val colors = MaterialTheme.colorScheme
+    val visible = visibleDisplayForPreview(display, hiddenRanges)
+    val tagRanges = HiddenTextPolicy.remapTagRanges(
+        TagHighlightPolicy.ranges(display.text),
+        display.text.length,
+        hiddenRanges,
+    )
     return AnnotatedString.Builder().apply {
-        append(display.text)
-        display.styles.forEach { range ->
+        append(visible.text)
+        visible.styles.forEach { range ->
             addStyle(
                 when (range.kind) {
                     DisplayStyleKind.BOLD -> SpanStyle(fontWeight = FontWeight.Bold)
@@ -271,18 +289,8 @@ private fun buildAnnotated(
                 range.end,
             )
         }
-        TagHighlightPolicy.ranges(display.text).forEach { range ->
+        tagRanges.forEach { range ->
             addStyle(SpanStyle(color = colors.primary), range.start, range.end)
-        }
-        hiddenRanges.forEach { range ->
-            addStyle(
-                SpanStyle(
-                    color = androidx.compose.ui.graphics.Color.Transparent,
-                    textGeometricTransform = TextGeometricTransform(scaleX = 0f),
-                ),
-                range.start,
-                range.end,
-            )
         }
     }.toAnnotatedString()
 }

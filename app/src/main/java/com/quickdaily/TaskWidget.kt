@@ -231,7 +231,9 @@ class TaskWidget : AppWidgetProvider() {
                     is WidgetLoadResult.Success -> null
                 }
                 WidgetSnapshots.tasks[widgetId] = WidgetSnapshots.Tasks(renderGeneration,
-                    WidgetDisplayPreparer.prepareTasks(items, WidgetDisplayPreparer.rules(context)), message)
+                    WidgetDisplayPreparer.filterForTaskWidget(
+                        WidgetDisplayPreparer.prepareTasks(items, WidgetDisplayPreparer.rules(context)),
+                    ), message)
                 val serviceIntent = Intent(context, TaskWidgetService::class.java).apply {
                     data = Uri.parse("quickdaily://task-widget/$widgetId/$renderGeneration")
                     putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)

@@ -90,4 +90,100 @@ class HiddenTextPolicyTest {
             HiddenTextPolicy.ranges("🙂abc", listOf("🙂")),
         )
     }
+
+    @Test
+    fun rulesWithLeadingOrTrailingNewlinesMatchAtDocumentEdgesAndBarriers() {
+        val flow = listOf(
+            HiddenFlowItem(DisplayText("顶部模板"), sourceText = "## 顶部模板"),
+            HiddenFlowItem(DisplayText("正文"), sourceText = "正文"),
+            HiddenFlowItem(DisplayText("[图片]"), sourceText = "![[a.png]]", barrierBefore = true, barrierAfter = true),
+            HiddenFlowItem(DisplayText("底部模板"), sourceText = "## 底部模板"),
+            HiddenFlowItem(DisplayText("结束行"), sourceText = "- 结束行"),
+        )
+
+        val applied = HiddenTextPolicy.applyDetailed(
+            flow,
+            listOf(
+                "\n## 顶部模板\n",
+                "## 底部模板\n- 结束行\n",
+            ),
+        )
+
+        assertTrue(HiddenTextPolicy.isFullyHidden(flow[0].display, applied.rangesByItem[0]))
+        assertTrue(applied.rangesByItem[1].isEmpty())
+        assertTrue(applied.rangesByItem[2].isEmpty())
+        assertTrue(HiddenTextPolicy.isFullyHidden(flow[3].display, applied.rangesByItem[3]))
+        assertTrue(HiddenTextPolicy.isFullyHidden(flow[4].display, applied.rangesByItem[4]))
+    }
+
+    @Test
+    fun trailingSpacesAndBomDoNotBreakRuleMatching() {
+        val flow = listOf(
+            HiddenFlowItem(DisplayText("今日复盘"), sourceText = "\uFEFF## 今日复盘  "),
+            HiddenFlowItem(DisplayText("做得好的事"), sourceText = "- 做得好的事\t "),
+            HiddenFlowItem(DisplayText("正常内容"), sourceText = "正常内容"),
+        )
+
+        val applied = HiddenTextPolicy.applyDetailed(
+            flow,
+            listOf("## 今日复盘\n- 做得好的事"),
+        )
+
+        assertTrue(HiddenTextPolicy.isFullyHidden(flow[0].display, applied.rangesByItem[0]))
+        assertTrue(HiddenTextPolicy.isFullyHidden(flow[1].display, applied.rangesByItem[1]))
+        assertTrue(applied.rangesByItem[2].isEmpty())
+    }
+
+    @Test
+    fun multilineRuleWithInternalBlankLineCollapsesEntireBlockToSingleSpacer() {
+        val flow = listOf(
+            HiddenFlowItem(DisplayText("模板头"), sourceText = "## 模板头"),
+            HiddenFlowItem(DisplayText(""), sourceText = ""),
+            HiddenFlowItem(DisplayText("模板尾"), sourceText = "- 模板尾"),
+            HiddenFlowItem(DisplayText("正常内容"), sourceText = "正常内容"),
+        )
+
+        val applied = HiddenTextPolicy.applyDetailed(flow, listOf("## 模板头\n\n- 模板尾"))
+        val collapsed = HiddenTextPolicy.collapseExtraRows(flow, applied.rangesByItem, applied.hiddenEmptyItems)
+
+        assertTrue(applied.hiddenEmptyItems[1])
+        assertEquals(listOf(false, true, true, false), collapsed)
+    }
+
+    @Test
+    fun regexMetacharactersAndMultipleOccurrencesAndCrLfAllMatchLiterally() {
+        val text = "a [x](1)*+?^\$.|\\ b\r\nc [x](1)*+?^\$.|\\ d"
+        val rule = "[x](1)*+?^\$.|\\"
+
+        val ranges = HiddenTextPolicy.ranges(text, listOf(rule))
+        assertEquals(2, ranges.size)
+        assertEquals(rule, text.substring(ranges[0].start, ranges[0].end))
+        assertEquals(rule, text.substring(ranges[1].start, ranges[1].end))
+
+        val multilineRanges = HiddenTextPolicy.ranges("foo\r\nbar\r\nfoo\r\nbar", listOf("foo\nbar"))
+        assertEquals(listOf(DisplayRange(0, 8), DisplayRange(10, 18)), multilineRanges)
+    }
+
+    @Test
+    fun stripHiddenRangesRemovesHiddenSlicesAndRemapsStylesAndTags() {
+        val display = DisplayText(
+            text = "📌secret hello world #keep #drop",
+            styles = listOf(
+                DisplayStyleRange(0, 8, DisplayStyleKind.LINK),
+                DisplayStyleRange(9, 14, DisplayStyleKind.BOLD),
+            ),
+        )
+        val hidden = HiddenTextPolicy.ranges(display.text, listOf("📌secret ", "#drop"))
+
+        val stripped = HiddenTextPolicy.stripHiddenRanges(display, hidden)
+        val remappedTags = HiddenTextPolicy.remapTagRanges(
+            TagHighlightPolicy.ranges(display.text),
+            display.text.length,
+            hidden,
+        )
+
+        assertEquals("hello world #keep ", stripped.text)
+        assertEquals(listOf(DisplayStyleRange(0, 5, DisplayStyleKind.BOLD)), stripped.styles)
+        assertEquals(listOf(TagHighlightRange(12, 17)), remappedTags)
+    }
 }
