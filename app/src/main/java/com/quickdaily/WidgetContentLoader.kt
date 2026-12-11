@@ -2,13 +2,11 @@ package com.quickdaily
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
-import android.text.style.ScaleXSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
@@ -427,6 +425,18 @@ object ReadWidgetViews {
     ): RemoteViews {
         val source = item.source
         val colors = WidgetAppearance.colors(context)
+        if (item.fullyHidden && !item.collapseLine) {
+            return simpleLine(
+                context = context,
+                display = DisplayText(""),
+                color = colors.foreground,
+                size = size,
+                blank = true,
+                highlightTags = false,
+            ).apply {
+                setViewVisibility(R.id.task_text, View.VISIBLE)
+            }
+        }
         return when (source.type) {
             "task" -> RemoteViews(context.packageName, R.layout.widget_diary_read_task).apply {
                 val uiContext = LocaleController.localizedContext(context)
@@ -512,12 +522,10 @@ object ReadWidgetViews {
         }.apply {
             setInt(R.id.task_text, "setMaxLines", size.readMaxLines)
             if (size.isTiny) setFloat(R.id.task_text, "setTextSize", 11f)
-            if (item.collapseLine) {
-                setViewVisibility(
-                    if (source.type == "task") R.id.task_row else R.id.task_text,
-                    View.GONE,
-                )
-            }
+            setViewVisibility(
+                if (source.type == "task") R.id.task_row else R.id.task_text,
+                if (item.collapseLine) View.GONE else View.VISIBLE,
+            )
         }
     }
 
@@ -532,10 +540,12 @@ object ReadWidgetViews {
         val builder = RemoteViews.RemoteCollectionItems.Builder()
             .setHasStableIds(false)
             .setViewTypeCount(3)
-        val prepared = WidgetDisplayPreparer.prepareRead(
-            items,
-            WidgetDisplayPreparer.rules(context),
-            imagePlaceholder = LocaleController.localizedContext(context).getString(R.string.qd_widget_image_placeholder),
+        val prepared = WidgetDisplayPreparer.filterForReadWidget(
+            WidgetDisplayPreparer.prepareRead(
+                items,
+                WidgetDisplayPreparer.rules(context),
+                imagePlaceholder = LocaleController.localizedContext(context).getString(R.string.qd_widget_image_placeholder),
+            ),
         )
         prepared.forEachIndexed { index, item ->
             builder.addItem(index.toLong(), create(context, item, size, widgetId, generation))
@@ -580,8 +590,9 @@ object ReadWidgetViews {
         hiddenRanges: List<DisplayRange> = emptyList(),
         highlightTags: Boolean = true,
     ): CharSequence {
-        val ssb = SpannableStringBuilder(display.text)
-        display.styles.forEach { range ->
+        val visible = HiddenTextPolicy.stripHiddenRanges(display, hiddenRanges)
+        val ssb = SpannableStringBuilder(visible.text)
+        visible.styles.forEach { range ->
             if (range.start !in 0..ssb.length || range.end !in 0..ssb.length || range.start >= range.end) {
                 return@forEach
             }
@@ -632,23 +643,20 @@ object ReadWidgetViews {
                 )
             }
         }
-        if (highlightTags) renderTags(ssb, colors)
-        hiddenRanges.forEach { range ->
-            val start = range.start.coerceIn(0, ssb.length)
-            val end = range.end.coerceIn(start, ssb.length)
-            if (start < end) {
-                ssb.setSpan(
-                    ForegroundColorSpan(Color.TRANSPARENT),
-                    start,
-                    end,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-                ssb.setSpan(
-                    ScaleXSpan(0f),
-                    start,
-                    end,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
+        if (highlightTags) {
+            HiddenTextPolicy.remapTagRanges(
+                TagHighlightPolicy.ranges(display.text),
+                display.text.length,
+                hiddenRanges,
+            ).forEach { range ->
+                if (range.start in 0..ssb.length && range.end in range.start..ssb.length && range.start < range.end) {
+                    ssb.setSpan(
+                        ForegroundColorSpan(colors.tagForeground),
+                        range.start,
+                        range.end,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
             }
         }
         return ssb
@@ -750,9 +758,10 @@ object TaskWidgetViews {
                     putExtra(WidgetFillInContract.EXTRA_GENERATION, generation)
                 }
             }
-            setOnClickFillInIntent(R.id.task_checkbox, fillIntent)
-            if (item.collapseLine) {
-                setViewVisibility(R.id.task_row, View.GONE)
+            val hideRow = item.collapseLine || item.fullyHidden
+            setViewVisibility(R.id.task_row, if (hideRow) View.GONE else View.VISIBLE)
+            if (!hideRow) {
+                setOnClickFillInIntent(R.id.task_checkbox, fillIntent)
             }
         }
     }
@@ -768,7 +777,9 @@ object TaskWidgetViews {
         val builder = RemoteViews.RemoteCollectionItems.Builder()
             .setHasStableIds(false)
             .setViewTypeCount(3)
-        val prepared = WidgetDisplayPreparer.prepareTasks(items, WidgetDisplayPreparer.rules(context))
+        val prepared = WidgetDisplayPreparer.filterForTaskWidget(
+            WidgetDisplayPreparer.prepareTasks(items, WidgetDisplayPreparer.rules(context)),
+        )
         prepared.forEachIndexed { index, item ->
             builder.addItem(index.toLong(), create(context, item, size, widgetId, generation))
         }

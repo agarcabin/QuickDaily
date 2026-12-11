@@ -322,8 +322,10 @@ class QuickDailyReadWidget : AppWidgetProvider() {
                     is WidgetLoadResult.Success -> null
                 }
                 WidgetSnapshots.read[widgetId] = WidgetSnapshots.Read(renderGeneration,
-                    WidgetDisplayPreparer.prepareRead(items, WidgetDisplayPreparer.rules(ctx),
-                        imagePlaceholder = uiContext.getString(R.string.qd_widget_image_placeholder)), message)
+                    WidgetDisplayPreparer.filterForReadWidget(
+                        WidgetDisplayPreparer.prepareRead(items, WidgetDisplayPreparer.rules(ctx),
+                            imagePlaceholder = uiContext.getString(R.string.qd_widget_image_placeholder)),
+                    ), message)
                 // API 26-30 fallback: bind the RemoteViewsService with BIND_REMOTEVIEWS.
                 val serviceIntent = Intent(ctx, QuickDailyReadWidgetService::class.java).apply {
                     data = Uri.parse("quickdaily://read-widget/$widgetId/$renderGeneration")

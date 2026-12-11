@@ -128,6 +128,56 @@ class WidgetDisplayPreparerTest {
         assertTrue(prepared.single().hiddenRanges.isEmpty())
     }
 
+    @Test
+    fun taskWidgetRendersInlineMarkdownSoAliasAndBoldRulesMatchConsistently() {
+        val tasks = listOf(
+            task("**模板** [[长页面名|别名提示]]", "/vault/today.md", 0),
+            task("真正要做的事", "/vault/today.md", 1),
+        )
+
+        val prepared = WidgetDisplayPreparer.prepareTasks(tasks, listOf("[[别名提示]]"))
+        val filtered = WidgetDisplayPreparer.filterForTaskWidget(prepared)
+
+        assertEquals("模板 [[别名提示]]", prepared[0].display.text)
+        assertTrue(prepared[0].hiddenRanges.isNotEmpty())
+        assertTrue(prepared[1].hiddenRanges.isEmpty())
+        assertEquals(2, filtered.size)
+
+        val fullHidePrepared = WidgetDisplayPreparer.prepareTasks(tasks, listOf("模板 [[别名提示]]"))
+        val fullHideFiltered = WidgetDisplayPreparer.filterForTaskWidget(fullHidePrepared)
+        assertTrue(fullHidePrepared[0].fullyHidden)
+        assertEquals(listOf("真正要做的事"), fullHideFiltered.map { it.display.text })
+    }
+
+    @Test
+    fun filterForTaskWidgetDropsFullyHiddenTasksAndOrphanHeaders() {
+        val headerA = TaskWidgetTaskParser.fileHeader("a.md", true)
+        val hiddenTask = task("占位任务", "/vault/a.md", 0)
+        val headerB = TaskWidgetTaskParser.fileHeader("b.md", false)
+        val visibleTask = task("正常任务", "/vault/b.md", 0)
+
+        val prepared = WidgetDisplayPreparer.prepareTasks(
+            listOf(headerA, hiddenTask, headerB, visibleTask),
+            listOf("占位任务"),
+        )
+        val filtered = WidgetDisplayPreparer.filterForTaskWidget(prepared)
+
+        assertEquals(listOf("b", "正常任务"), filtered.map { it.display.text })
+    }
+
+    @Test
+    fun readWidgetCollapsesMultilineBlockWithBlankLineAndTrailingNewline() {
+        val body = "## 复盘\r\n\r\n- 模板项 \r\n正常正文"
+        val items = WidgetContentLoader.parseReadLines(body, body, "/vault/today.md", 0)
+
+        val prepared = WidgetDisplayPreparer.prepareRead(items, listOf("## 复盘\n\n- 模板项\n"))
+        val filtered = WidgetDisplayPreparer.filterForReadWidget(prepared)
+
+        assertEquals(2, filtered.size)
+        assertTrue(filtered[0].fullyHidden)
+        assertEquals("正常正文", filtered[1].display.text)
+    }
+
     private fun task(text: String, path: String, lineIndex: Int) = TaskWidgetItem(
         text = text,
         sourcePath = path,

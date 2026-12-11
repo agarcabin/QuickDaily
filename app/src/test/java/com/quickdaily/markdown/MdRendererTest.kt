@@ -1,5 +1,9 @@
 package com.quickdaily.markdown
 
+import com.quickdaily.DisplayStyleKind
+import com.quickdaily.DisplayStyleRange
+import com.quickdaily.DisplayText
+import com.quickdaily.HiddenTextPolicy
 import com.quickdaily.ObsidianFileIndex
 import com.quickdaily.ObsidianLinkPolicy
 import com.quickdaily.TaskActionRef
@@ -121,5 +125,54 @@ class MdRendererTest {
         } finally {
             ObsidianFileIndex.clearForTest()
         }
+    }
+
+    @Test
+    fun prepareMdLinesMarksFullyHiddenTaskBulletOrderedAndImageForCleanSpacer() {
+        val markdown = listOf(
+            "- [ ] 模板任务",
+            "- 模板列表",
+            "1. 模板序号",
+            "![[banner.png]]",
+            "正文保留",
+        ).joinToString("\r\n")
+
+        val prepared = prepareMdLines(
+            text = markdown,
+            hiddenDisplayTexts = listOf(
+                "- [ ] 模板任务\n- 模板列表\n1. 模板序号\n",
+                "![[banner.png]]",
+            ),
+        )
+
+        assertTrue(prepared[0].fullyHidden && !prepared[0].collapseLine)
+        assertTrue(prepared[1].fullyHidden && prepared[1].collapseLine)
+        assertTrue(prepared[2].fullyHidden && prepared[2].collapseLine)
+        assertTrue(prepared[3].fullyHidden && !prepared[3].collapseLine)
+        assertTrue(!prepared[4].fullyHidden && !prepared[4].collapseLine)
+    }
+
+    @Test
+    fun visibleDisplayForPreviewRemovesHiddenTextIncludingEmojiAndKeepsSurvivingStyles() {
+        val prepared = prepareMdLines(
+            text = "[[模板页|📌隐藏别名]] **保留加粗**",
+            hiddenDisplayTexts = listOf("[[📌隐藏别名]]"),
+        ).single()
+
+        val visibleFromPrepared = visibleDisplayForPreview(prepared.display, prepared.hiddenRanges)
+        assertEquals(" 保留加粗", visibleFromPrepared.text)
+        assertEquals(listOf(DisplayStyleRange(1, 5, DisplayStyleKind.BOLD)), visibleFromPrepared.styles)
+
+        val directDisplay = DisplayText(
+            text = "📌隐藏前缀 保留加粗 隐藏链接",
+            styles = listOf(
+                DisplayStyleRange(7, 11, DisplayStyleKind.BOLD),
+                DisplayStyleRange(12, 16, DisplayStyleKind.LINK),
+            ),
+        )
+        val directRanges = HiddenTextPolicy.ranges(directDisplay.text, listOf("📌隐藏前缀 ", " 隐藏链接"))
+        val directVisible = visibleDisplayForPreview(directDisplay, directRanges)
+        assertEquals("保留加粗", directVisible.text)
+        assertEquals(listOf(DisplayStyleRange(0, 4, DisplayStyleKind.BOLD)), directVisible.styles)
     }
 }

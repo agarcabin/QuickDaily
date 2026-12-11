@@ -7,6 +7,7 @@ internal data class PreparedReadWidgetItem(
     val display: DisplayText,
     val hiddenRanges: List<DisplayRange>,
     val collapseLine: Boolean,
+    val fullyHidden: Boolean = false,
 )
 
 internal data class PreparedTaskWidgetItem(
@@ -14,6 +15,7 @@ internal data class PreparedTaskWidgetItem(
     val display: DisplayText,
     val hiddenRanges: List<DisplayRange>,
     val collapseLine: Boolean,
+    val fullyHidden: Boolean = false,
 )
 
 internal object WidgetDisplayPreparer {
@@ -36,12 +38,18 @@ internal object WidgetDisplayPreparer {
                 barrierAfter = item.type == "image",
             )
         }
-        val hidden = HiddenTextPolicy.apply(flow, rules)
-        val collapsed = HiddenTextPolicy.collapseExtraRows(flow, hidden)
+        val applied = HiddenTextPolicy.applyDetailed(flow, rules)
+        val collapsed = HiddenTextPolicy.collapseExtraRows(flow, applied.rangesByItem, applied.hiddenEmptyItems)
         return items.indices.map { index ->
-            PreparedReadWidgetItem(items[index], displays[index], hidden[index], collapsed[index])
+            val hiddenRanges = applied.rangesByItem[index]
+            val fullyHidden = HiddenTextPolicy.isFullyHidden(displays[index], hiddenRanges) ||
+                applied.hiddenEmptyItems[index]
+            PreparedReadWidgetItem(items[index], displays[index], hiddenRanges, collapsed[index], fullyHidden)
         }
     }
+
+    fun filterForReadWidget(items: List<PreparedReadWidgetItem>): List<PreparedReadWidgetItem> =
+        items.filterNot { it.collapseLine }
 
     fun prepareTasks(
         items: List<TaskWidgetItem>,
@@ -51,7 +59,7 @@ internal object WidgetDisplayPreparer {
             if (item.isDateHeader || item.isFileHeader) {
                 DisplayText(item.text)
             } else {
-                DisplayText(item.text.trim())
+                InlineDisplayPolicy.render(item.text.trim(), InlineSurface.WIDGET)
             }
         }
         val flow = items.mapIndexed { index, item ->
@@ -80,10 +88,33 @@ internal object WidgetDisplayPreparer {
                 )
             }
         }
-        val hidden = HiddenTextPolicy.apply(flow, rules)
-        val collapsed = HiddenTextPolicy.collapseExtraRows(flow, hidden)
+        val applied = HiddenTextPolicy.applyDetailed(flow, rules)
+        val collapsed = HiddenTextPolicy.collapseExtraRows(flow, applied.rangesByItem, applied.hiddenEmptyItems)
         return items.indices.map { index ->
-            PreparedTaskWidgetItem(items[index], displays[index], hidden[index], collapsed[index])
+            val isHeader = items[index].isDateHeader || items[index].isFileHeader
+            val hiddenRanges = applied.rangesByItem[index]
+            val fullyHidden = !isHeader && HiddenTextPolicy.isFullyHidden(displays[index], hiddenRanges)
+            PreparedTaskWidgetItem(items[index], displays[index], hiddenRanges, collapsed[index], fullyHidden)
+        }
+    }
+
+    fun filterForTaskWidget(items: List<PreparedTaskWidgetItem>): List<PreparedTaskWidgetItem> {
+        val visible = items.filterNot { it.collapseLine || it.fullyHidden }
+        return buildList {
+            visible.forEachIndexed { index, item ->
+                val isHeader = item.source.isDateHeader || item.source.isFileHeader
+                if (!isHeader) {
+                    add(item)
+                    return@forEachIndexed
+                }
+                val hasVisibleTaskAfter = visible
+                    .drop(index + 1)
+                    .takeWhile { !it.source.isDateHeader && !it.source.isFileHeader }
+                    .isNotEmpty()
+                if (hasVisibleTaskAfter) {
+                    add(item)
+                }
+            }
         }
     }
 
