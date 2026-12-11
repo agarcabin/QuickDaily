@@ -175,4 +175,60 @@ class MdRendererTest {
         assertEquals("保留加粗", directVisible.text)
         assertEquals(listOf(DisplayStyleRange(0, 4, DisplayStyleKind.BOLD)), directVisible.styles)
     }
+
+    @Test
+    fun previewPreservesSurroundingTextOnInlinePartialHideWhileHidingFullBlocksAndLists() {
+        val markdown = buildString {
+            append("VisibleKeepTop\n")
+            append("- [ ] SecretTaskHidden 🔥\n")
+            append("- SecretBulletHidden\n")
+            append("1. SecretOrderedHidden\n")
+            append("BlockHead  \r\n\r\nBlockTail\n")
+            append("![cover](cover.png)\n")
+            append("PlainLeft SecretLink🎉 PlainRight\n")
+            append("KeepLeft [SecretLink🎉](https://example.com) KeepRight\n")
+            append("VisibleKeepBottom")
+        }
+        val rules = listOf(
+            "\n\n- [ ] SecretTaskHidden 🔥\n\n",
+            "- SecretBulletHidden",
+            "1. SecretOrderedHidden",
+            "\nBlockHead\n\nBlockTail\n",
+            "![cover](cover.png)",
+            "SecretLink🎉",
+        )
+
+        val prepared = prepareMdLines(markdown, rules)
+        val visibleLines = prepared
+            .filterNot { it.collapseLine || it.fullyHidden }
+            .map { visibleDisplayForPreview(it.display, it.hiddenRanges).text }
+
+        assertEquals(
+            listOf(
+                "VisibleKeepTop",
+                "PlainLeft  PlainRight",
+                "KeepLeft  KeepRight",
+                "VisibleKeepBottom",
+            ),
+            visibleLines,
+        )
+        assertTrue(prepared[1].fullyHidden) // - [ ] SecretTaskHidden 🔥
+        assertTrue(prepared[2].fullyHidden) // - SecretBulletHidden
+        assertTrue(prepared[3].fullyHidden) // 1. SecretOrderedHidden
+        assertTrue(prepared[4].fullyHidden) // BlockHead
+        assertTrue(prepared[5].fullyHidden) // internal blank line
+        assertTrue(prepared[6].fullyHidden) // BlockTail
+        assertTrue(prepared[7].fullyHidden) // ![cover](cover.png)
+    }
+
+    @Test
+    fun previewHidesRawMarkdownLinkRuleInlineWithoutDroppingSurroundingText() {
+        val markdown = "KeepLeft [SecretLink🎉](https://example.com) KeepRight"
+        val prepared = prepareMdLines(markdown, listOf("[SecretLink🎉](https://example.com)")).single()
+        val visible = visibleDisplayForPreview(prepared.display, prepared.hiddenRanges)
+
+        assertTrue(!prepared.fullyHidden)
+        assertEquals("KeepLeft  KeepRight", visible.text)
+        assertTrue(visible.styles.isEmpty())
+    }
 }

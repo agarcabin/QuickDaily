@@ -178,6 +178,88 @@ class WidgetDisplayPreparerTest {
         assertEquals("正常正文", filtered[1].display.text)
     }
 
+    @Test
+    fun readWidgetPreservesSurroundingTextForInlinePartialRulesAndHidesFullLines() {
+        val body = buildString {
+            append("VisibleKeepTop\n")
+            append("- [ ] SecretTaskHidden 🔥\n")
+            append("- SecretBulletHidden\n")
+            append("1. SecretOrderedHidden\n")
+            append("BlockHead  \r\n\r\nBlockTail\n")
+            append("![[cover.png]]\n")
+            append("PlainLeft SecretLink🎉 PlainRight\n")
+            append("KeepLeft [SecretLink🎉](https://example.com) KeepRight\n")
+            append("- BulletLeft [SecretLink🎉](https://example.com) BulletRight")
+        }
+        val items = WidgetContentLoader.parseReadLines(body, body, "/vault/today.md", 0)
+
+        val preparedDisplayRule = WidgetDisplayPreparer.prepareRead(
+            items,
+            listOf(
+                "\n\n- [ ] SecretTaskHidden 🔥\n\n",
+                "- SecretBulletHidden",
+                "1. SecretOrderedHidden",
+                "\nBlockHead\n\nBlockTail\n",
+                "![[cover.png]]",
+                "SecretLink🎉",
+            ),
+        )
+        val visibleDisplayRule = WidgetDisplayPreparer.filterForReadWidget(preparedDisplayRule)
+            .filterNot { it.fullyHidden }
+            .map { HiddenTextPolicy.stripHiddenRanges(it.display, it.hiddenRanges).text }
+
+        assertEquals(
+            listOf(
+                "VisibleKeepTop",
+                "PlainLeft  PlainRight",
+                "KeepLeft  KeepRight",
+                "  •  BulletLeft  BulletRight",
+            ),
+            visibleDisplayRule,
+        )
+
+        val preparedRawLinkRule = WidgetDisplayPreparer.prepareRead(
+            items,
+            listOf("[SecretLink🎉](https://example.com)"),
+        )
+        val linkLine = preparedRawLinkRule.first { it.source.rawLine?.startsWith("KeepLeft") == true }
+        val bulletLine = preparedRawLinkRule.first { it.source.rawLine?.startsWith("- BulletLeft") == true }
+        assertTrue(!linkLine.fullyHidden)
+        assertEquals("KeepLeft  KeepRight", HiddenTextPolicy.stripHiddenRanges(linkLine.display, linkLine.hiddenRanges).text)
+        assertTrue(!bulletLine.fullyHidden)
+        assertEquals("  •  BulletLeft  BulletRight", HiddenTextPolicy.stripHiddenRanges(bulletLine.display, bulletLine.hiddenRanges).text)
+    }
+
+    @Test
+    fun taskWidgetPreservesSurroundingTextForInlinePartialRulesAndHidesFullTask() {
+        val tasks = listOf(
+            task("SecretTaskHidden 🔥", "/vault/today.md", 0),
+            task("KeepLeft [SecretLink🎉](https://example.com) KeepRight", "/vault/today.md", 1),
+            task("PlainLeft SecretLink🎉 PlainRight", "/vault/today.md", 2),
+        )
+
+        val byDisplay = WidgetDisplayPreparer.prepareTasks(
+            tasks,
+            listOf("\n- [ ] SecretTaskHidden 🔥\n", "SecretLink🎉"),
+        )
+        val filteredByDisplay = WidgetDisplayPreparer.filterForTaskWidget(byDisplay)
+        assertEquals(2, filteredByDisplay.size)
+        assertEquals(
+            listOf("KeepLeft  KeepRight", "PlainLeft  PlainRight"),
+            filteredByDisplay.map { HiddenTextPolicy.stripHiddenRanges(it.display, it.hiddenRanges).text },
+        )
+
+        val byRawLink = WidgetDisplayPreparer.prepareTasks(
+            tasks,
+            listOf("[SecretLink🎉](https://example.com)"),
+        )
+        assertTrue(!byRawLink[1].fullyHidden)
+        assertEquals(
+            "KeepLeft  KeepRight",
+            HiddenTextPolicy.stripHiddenRanges(byRawLink[1].display, byRawLink[1].hiddenRanges).text,
+        )
+    }
+
     private fun task(text: String, path: String, lineIndex: Int) = TaskWidgetItem(
         text = text,
         sourcePath = path,

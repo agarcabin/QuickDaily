@@ -32,13 +32,17 @@ class WidgetContentLoaderTest {
     fun orderedReadItemsRespectHiddenTextAndPlainMode() {
         val body = "3. private public"
         val items = WidgetContentLoader.parseReadLines(body, body, "/vault/today.md", 0)
-        val prepared = WidgetDisplayPreparer.prepareRead(items, listOf("private"))
+        val partialPrepared = WidgetDisplayPreparer.prepareRead(items, listOf("private"))
+        val fullPrepared = WidgetDisplayPreparer.prepareRead(items, listOf(body))
         val plain = WidgetContentLoader.parsePlainReadLines("3. **literal**")
 
-        assertEquals("3. private public", prepared.single().display.text)
-        // Existing source-text matching hides the entire matching source row.
-        assertEquals(listOf(DisplayRange(0, body.length)), prepared.single().hiddenRanges)
-        assertEquals(body, prepared.single().source.rawLine)
+        assertEquals("3. private public", partialPrepared.single().display.text)
+        assertEquals(listOf(DisplayRange(3, 10)), partialPrepared.single().hiddenRanges)
+        assertTrue(!partialPrepared.single().fullyHidden)
+        assertEquals("3.  public", HiddenTextPolicy.stripHiddenRanges(partialPrepared.single().display, partialPrepared.single().hiddenRanges).text)
+        assertEquals(listOf(DisplayRange(0, body.length)), fullPrepared.single().hiddenRanges)
+        assertTrue(fullPrepared.single().fullyHidden)
+        assertEquals(body, partialPrepared.single().source.rawLine)
         assertEquals("3. **literal**", WidgetDisplayPreparer.prepareRead(plain, emptyList()).single().display.text)
     }
 

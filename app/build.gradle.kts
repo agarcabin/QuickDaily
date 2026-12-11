@@ -13,7 +13,7 @@ android {
         applicationId = "com.quickdaily"
         minSdk = 26
         targetSdk = 35
-        versionCode = 92
+        versionCode = 93
         versionName = "2.0.3"
     }
 

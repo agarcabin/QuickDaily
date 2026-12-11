@@ -28,11 +28,15 @@ internal object WidgetDisplayPreparer {
         rules: List<String>,
         imagePlaceholder: String = "[图片]",
     ): List<PreparedReadWidgetItem> {
-        val displays = items.map { item -> readDisplay(item, imagePlaceholder) }
+        val mappedDisplays = items.map { item -> readDisplayMapped(item, imagePlaceholder) }
+        val displays = mappedDisplays.map { it.first }
         val flow = items.mapIndexed { index, item ->
+            val (display, inlineOffset, sourceMap) = mappedDisplays[index]
             HiddenFlowItem(
-                display = displays[index],
+                display = display,
                 sourceText = item.rawLine,
+                sourceInlineOffset = inlineOffset,
+                sourceMap = sourceMap,
                 joinsPrevious = true,
                 barrierBefore = item.type == "image",
                 barrierAfter = item.type == "image",
@@ -55,13 +59,22 @@ internal object WidgetDisplayPreparer {
         items: List<TaskWidgetItem>,
         rules: List<String>,
     ): List<PreparedTaskWidgetItem> {
-        val displays = items.map { item ->
+        val mappedDisplays = items.map { item ->
             if (item.isDateHeader || item.isFileHeader) {
-                DisplayText(item.text)
+                Triple(DisplayText(item.text), 0, null as SourceDisplayMap?)
             } else {
-                InlineDisplayPolicy.render(item.text.trim(), InlineSurface.WIDGET)
+                val inlineText = item.text.trim()
+                val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, inlineText)
+                val mapped = InlineDisplayPolicy.renderMapped(
+                    raw = inlineText,
+                    surface = InlineSurface.WIDGET,
+                    rawOffset = offset,
+                    displayOffset = 0,
+                )
+                Triple(mapped.display, offset, mapped.sourceMap)
             }
         }
+        val displays = mappedDisplays.map { it.first }
         val flow = items.mapIndexed { index, item ->
             if (item.isDateHeader || item.isFileHeader) {
                 HiddenFlowItem(
@@ -80,9 +93,12 @@ internal object WidgetDisplayPreparer {
                     previous.sourcePath == item.sourcePath &&
                     previous.lineIndex >= 0 &&
                     item.lineIndex == previous.lineIndex + 1
+                val (display, inlineOffset, sourceMap) = mappedDisplays[index]
                 HiddenFlowItem(
-                    display = displays[index],
+                    display = display,
                     sourceText = item.rawLine,
+                    sourceInlineOffset = inlineOffset,
+                    sourceMap = sourceMap,
                     joinsPrevious = continuous,
                     barrierBefore = !continuous,
                 )
@@ -118,17 +134,47 @@ internal object WidgetDisplayPreparer {
         }
     }
 
-    private fun readDisplay(item: ReadWidgetItem, imagePlaceholder: String): DisplayText = when (item.type) {
-        "task", "heading", "ordered" -> InlineDisplayPolicy.render(item.text, InlineSurface.WIDGET)
-        "quote" -> DisplayText(" ▍ ").plus(InlineDisplayPolicy.render(item.text, InlineSurface.WIDGET))
-        "bullet" -> DisplayText("  •  ").plus(InlineDisplayPolicy.render(item.text, InlineSurface.WIDGET))
-        "image" -> DisplayText(imagePlaceholder)
-        "hr" -> DisplayText(" ─────────────────")
-        "blank" -> DisplayText("")
+    private fun readDisplayMapped(
+        item: ReadWidgetItem,
+        imagePlaceholder: String,
+    ): Triple<DisplayText, Int, SourceDisplayMap?> = when (item.type) {
+        "task", "heading", "ordered" -> {
+            val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, item.text)
+            val mapped = InlineDisplayPolicy.renderMapped(item.text, InlineSurface.WIDGET, rawOffset = offset)
+            Triple(mapped.display, offset, mapped.sourceMap)
+        }
+        "quote" -> {
+            val prefix = DisplayText(" ▍ ")
+            val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, item.text)
+            val mapped = InlineDisplayPolicy.renderMapped(
+                raw = item.text,
+                surface = InlineSurface.WIDGET,
+                rawOffset = offset,
+                displayOffset = prefix.text.length,
+            )
+            Triple(prefix.plus(mapped.display), offset, mapped.sourceMap)
+        }
+        "bullet" -> {
+            val prefix = DisplayText("  •  ")
+            val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, item.text)
+            val mapped = InlineDisplayPolicy.renderMapped(
+                raw = item.text,
+                surface = InlineSurface.WIDGET,
+                rawOffset = offset,
+                displayOffset = prefix.text.length,
+            )
+            Triple(prefix.plus(mapped.display), offset, mapped.sourceMap)
+        }
+        "image" -> Triple(DisplayText(imagePlaceholder), 0, null)
+        "hr" -> Triple(DisplayText(" ─────────────────"), 0, null)
+        "blank" -> Triple(DisplayText(""), 0, null)
         else -> if (item.renderInlineMarkdown) {
-            InlineDisplayPolicy.render(item.text, InlineSurface.WIDGET)
+            val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, item.text)
+            val mapped = InlineDisplayPolicy.renderMapped(item.text, InlineSurface.WIDGET, rawOffset = offset)
+            Triple(mapped.display, offset, mapped.sourceMap)
         } else {
-            DisplayText(item.text)
+            val offset = InlineDisplayPolicy.findInlineSourceOffset(item.rawLine, item.text)
+            Triple(DisplayText(item.text), offset, SourceDisplayMap.literal(offset, 0, item.text.length))
         }
     }
 

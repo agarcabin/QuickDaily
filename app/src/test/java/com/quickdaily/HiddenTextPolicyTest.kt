@@ -186,4 +186,64 @@ class HiddenTextPolicyTest {
         assertEquals(listOf(DisplayStyleRange(0, 5, DisplayStyleKind.BOLD)), stripped.styles)
         assertEquals(listOf(TagHighlightRange(12, 17)), remappedTags)
     }
+
+    @Test
+    fun inlinePartialMatchInPlainTextNeverHidesWholeLine() {
+        val raw = "PlainLeft SecretLink🎉 PlainRight"
+        val mapped = InlineDisplayPolicy.renderMapped(raw, InlineSurface.EDITOR)
+        val flow = listOf(
+            HiddenFlowItem(
+                display = mapped.display,
+                sourceText = raw,
+                sourceMap = mapped.sourceMap,
+            ),
+        )
+
+        val applied = HiddenTextPolicy.applyDetailed(flow, listOf("SecretLink🎉"))
+        val visible = HiddenTextPolicy.stripHiddenRanges(mapped.display, applied.rangesByItem[0])
+
+        assertTrue(!HiddenTextPolicy.isFullyHidden(mapped.display, applied.rangesByItem[0]))
+        assertEquals("PlainLeft  PlainRight", visible.text)
+    }
+
+    @Test
+    fun inlinePartialMatchInMarkdownLinkHidesOnlyLinkForBothDisplayAndRawRules() {
+        val raw = "KeepLeft [SecretLink🎉](https://example.com) KeepRight"
+        val mapped = InlineDisplayPolicy.renderMapped(raw, InlineSurface.EDITOR)
+        val flow = listOf(
+            HiddenFlowItem(
+                display = mapped.display,
+                sourceText = raw,
+                sourceMap = mapped.sourceMap,
+            ),
+        )
+
+        val byDisplayRule = HiddenTextPolicy.applyDetailed(flow, listOf("SecretLink🎉"))
+        val visibleByDisplay = HiddenTextPolicy.stripHiddenRanges(mapped.display, byDisplayRule.rangesByItem[0])
+        assertTrue(!HiddenTextPolicy.isFullyHidden(mapped.display, byDisplayRule.rangesByItem[0]))
+        assertEquals("KeepLeft  KeepRight", visibleByDisplay.text)
+        assertTrue(visibleByDisplay.styles.isEmpty())
+
+        val byRawLinkRule = HiddenTextPolicy.applyDetailed(flow, listOf("[SecretLink🎉](https://example.com)"))
+        val visibleByRawLink = HiddenTextPolicy.stripHiddenRanges(mapped.display, byRawLinkRule.rangesByItem[0])
+        assertTrue(!HiddenTextPolicy.isFullyHidden(mapped.display, byRawLinkRule.rangesByItem[0]))
+        assertEquals("KeepLeft  KeepRight", visibleByRawLink.text)
+        assertTrue(visibleByRawLink.styles.isEmpty())
+    }
+
+    @Test
+    fun rawPartialMatchWithoutSourceMapDoesNotEscalateToFullLineHide() {
+        val flow = listOf(
+            HiddenFlowItem(
+                display = DisplayText("KeepLeft SecretLink🎉 KeepRight"),
+                sourceText = "KeepLeft [SecretLink🎉](https://example.com) KeepRight",
+            ),
+        )
+
+        val applied = HiddenTextPolicy.applyDetailed(flow, listOf("SecretLink🎉"))
+        val visible = HiddenTextPolicy.stripHiddenRanges(flow[0].display, applied.rangesByItem[0])
+
+        assertTrue(!HiddenTextPolicy.isFullyHidden(flow[0].display, applied.rangesByItem[0]))
+        assertEquals("KeepLeft  KeepRight", visible.text)
+    }
 }
