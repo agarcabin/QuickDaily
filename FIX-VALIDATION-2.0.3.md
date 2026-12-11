@@ -3,7 +3,7 @@
 - **日期**：2026-12-10
 - **分支**：`release/2.0.3`
 - **基线**：`origin/codex/saf-settings-changelog`（`53d629670eb5a3a8134f97e816f06e6d96d9fbaf`，`2.0.2 / 89`）
-- **目标版本**：`2.0.3` / `versionCode = 91`
+- **目标版本**：`2.0.3` / `versionCode = 92`（原位重发，较 91 追加屏蔽指定文本修复与多段 UI 遮挡修复）
 
 ## 一、阶段二核心修复清单（P0 10 项 + P1 7 项）
 
@@ -80,3 +80,24 @@ git diff --check
 3. 在 `.MyVault` / `.sync/Vault` 隐藏目录下验证本地 FILE 模式（手动填路径）读写、双链/标签索引正常，并按厂商机型实测 SAF `.obsidian` 读取表现。
 4. 在 Obsidian 修改附件路径为 `./附件`（确认真实键入非灰字占位符）后直接从主编辑器、悬浮窗与系统分享插入图片，验证落盘到 `<笔记目录>/附件/` 且设置页摘要显示正确。
 5. 显式 SAF 本地/云盘目录进入设置点击右上角勾选或侧滑返回不降级为 `FILE`，撤销 SAF 权限不崩溃；多图与含 `#`/`[1]`/`^` 文件名分享无失败与双 Toast；全屏速录中英文标题正常；任务/便签小部件空态点击刷新正常。
+
+## 六、原位重发追加修复与验收记录（`2.0.3 / versionCode = 92`，2026-12-11）
+
+### 追加修复项
+1. **屏蔽指定文本偶发失效彻底修复**：
+   - `DisplayTextPolicy.kt`：兼容规则首尾多余换行（文首/文末/图片 barrier 处均生效）、每行行尾空白/Markdown 硬换行空格与 UTF-8 BOM；`ranges()` 兼容 CRLF 文本并映射回原 UTF-16 偏移；`applyDetailed()` 追踪跨行匹配覆盖到的内部空行，确保多行屏蔽块稳定折叠；新增 `stripHiddenRanges()` 与 `remapTagRanges()` 在渲染层真实剔除隐藏文本并重映射样式与标签（不改动源文件）。
+   - `MdRenderer.kt`：全隐藏任务/无序列表/有序列表/图片统一渲染为空白 `Spacer(8.dp)`，消除残留勾选框、`•`、`1.` 与已加载图片；预览改用渲染层裁剪隐藏区间，消除彩色 Emoji 透明失效与链接下划线残留。
+   - `WidgetDisplayPreparer.kt` / `WidgetContentLoader.kt` / `QuickDailyReadWidget.kt` / `TaskWidget.kt`：任务小部件补齐 `InlineDisplayPolicy.render(..., InlineSurface.WIDGET)` 使三端屏蔽规则一致；便签小部件过滤折叠行且全隐藏首行渲染为纯空白行；任务小部件过滤全隐藏任务与孤立分组头；`create()` 显式设置 `View.VISIBLE` / `View.GONE` 消除 `ListView` 复用污染。
+   - `HiddenTextConfig.kt` / `SettingsScreen.kt`：`decode()` 剥离 BOM 并跳过脏元素保留有效规则；弹窗草稿 `hiddenDraft` / `nextHiddenRowId` 改用 `rememberSaveable` 避免配置变更丢草稿。
+2. **添加多段屏蔽文本 UI 遮挡修复**：
+   - `SettingsScreen.kt`：`HiddenTextDialog` 将 `.imePadding()` 移至外层 `BoxWithConstraints` 并按可用高度动态约束 `maxDialogHeight`（上限 `640.dp`），内部滚动列表改用 `weight(1f, fill = false)` 且在 `<320.dp` 紧凑视口下自动切入紧凑滚动模式，新增条目在 `withFrameNanos` 后自动滚到底部，消除添加 3+ 段或弹出软键盘时裁切/遮挡按钮的问题。
+3. **面向普通用户的 2.0.3 更新日志改写**：
+   - 同步改写 `SettingsScreen.kt`（`CHANGELOG_2_0_3`）、`version.json`（无 BOM UTF-8）与 `RELEASE-2.0.3.md`，去除内部实现与开发术语。
+
+### `2.0.3 / 92` 门禁与 Release APK 核查
+- **单元测试（`:app:testDebugUnitTest`）**：**374/374 通过**（较 91 基线 362 项新增 **12 项**，0 失败、0 错误、0 跳过）。
+- **Android Lint（`:app:lintDebug`）**：**0 Error、97 Warning**。
+- **本地化与格式门禁**：`:app:verifyLocalizationStrict`、`:app:verifyLocalizationSource`（0 findings）与 `git diff --check` 均通过。
+- **包信息**：`com.quickdaily`，`versionName = 2.0.3`，`versionCode = 92`，大小 `6,490,316` 字节，无 `debuggable` 标记。
+- **APK SHA-256**：`3e9167f9f6c3bf0f55837548a02ab3d765d714ba528b28b7b6daef2075b8b939`
+- **签名证书 SHA-256**：`14952748ea7a4a7c60b2689cb1f952b0ee827cc90818bd8498bc9a2303cf9bd3`
